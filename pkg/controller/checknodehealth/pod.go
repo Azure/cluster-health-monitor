@@ -144,11 +144,24 @@ func (r *CheckNodeHealthReconciler) buildHealthCheckPod(cnh *chmv1alpha1.CheckNo
 		Spec: corev1.PodSpec{
 			ServiceAccountName: serviceAccountName,
 			RestartPolicy:      corev1.RestartPolicyNever,
-			NodeName:           cnh.Spec.NodeRef.Name, // Schedule on specific node
+			Affinity: &corev1.Affinity{
+				NodeAffinity: &corev1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+						NodeSelectorTerms: []corev1.NodeSelectorTerm{
+							{
+								MatchFields: []corev1.NodeSelectorRequirement{
+									{
+										Key:      "metadata.name",
+										Operator: corev1.NodeSelectorOpIn,
+										Values:   []string{cnh.Spec.NodeRef.Name},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
 			Tolerations: []corev1.Toleration{
-				// NoExecute taints are enforced by the node lifecycle controller even when
-				// NodeName is pre-set (bypassing the scheduler), so an explicit toleration
-				// is required to prevent eviction from nodes tainted with CriticalAddonsOnly.
 				{
 					Key:      "CriticalAddonsOnly",
 					Operator: corev1.TolerationOpEqual,
@@ -198,8 +211,6 @@ func configureGPUChecker(c *corev1.Container, g gpuChecks) {
 		c.Args = append(c.Args, fmt.Sprintf("--gpu-skip-reason=%s", g.skipReason))
 		return
 	}
-	// Because the controller bypasses the scheduler by setting the node name directly, if we cannot claim all the GPUs, the pod goes straight to a Failed state.
-	// TODO: we should figure something out so that we can reliably schedule the checks with exclusive GPU access.
 	gpus := *resource.NewQuantity(g.gpus, resource.DecimalSI)
 	c.Resources = corev1.ResourceRequirements{
 		Limits:   corev1.ResourceList{nvidiaGPUResourceName: gpus},

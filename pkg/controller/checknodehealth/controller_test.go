@@ -121,7 +121,7 @@ func TestReconcile(t *testing.T) {
 		expectError         bool
 		expectedPodCreated  bool
 		expectedPodDeleted  bool
-		expectedPodNodeName string
+		expectedTargetNode  string
 		expectedPodImage    string
 		validateFunc        func(t *testing.T, fakeClient client.Client, cnh *chmv1alpha1.CheckNodeHealth)
 	}{
@@ -133,13 +133,13 @@ func TestReconcile(t *testing.T) {
 					NodeRef: chmv1alpha1.NodeReference{Name: "test-node"},
 				},
 			},
-			triggerDeletion:     false,
-			expectedResult:      ctrl.Result{RequeueAfter: 30 * time.Second}, // Requeue to check pod status
-			expectError:         false,
-			expectedPodCreated:  true, // Pod is created after finalizer is added
-			expectedPodDeleted:  false,
-			expectedPodNodeName: "test-node",
-			expectedPodImage:    "ubuntu:latest",
+			triggerDeletion:    false,
+			expectedResult:     ctrl.Result{RequeueAfter: 30 * time.Second}, // Requeue to check pod status
+			expectError:        false,
+			expectedPodCreated: true, // Pod is created after finalizer is added
+			expectedPodDeleted: false,
+			expectedTargetNode: "test-node",
+			expectedPodImage:   "ubuntu:latest",
 			validateFunc: func(t *testing.T, fakeClient client.Client, cnh *chmv1alpha1.CheckNodeHealth) {
 				// Fetch the updated CheckNodeHealth to verify finalizer
 				updatedCnh := &chmv1alpha1.CheckNodeHealth{}
@@ -907,8 +907,30 @@ func TestReconcile(t *testing.T) {
 					t.Errorf("Expected pod to be created, got error: %v", err)
 				} else {
 					// Verify pod properties
-					if tt.expectedPodNodeName != "" && pod.Spec.NodeName != tt.expectedPodNodeName {
-						t.Errorf("Expected pod NodeName '%s', got '%s'", tt.expectedPodNodeName, pod.Spec.NodeName)
+					if pod.Spec.NodeName != "" {
+						t.Errorf("Expected scheduler to assign NodeName, got %q", pod.Spec.NodeName)
+					}
+					if tt.expectedTargetNode != "" {
+						wantAffinity := &corev1.Affinity{
+							NodeAffinity: &corev1.NodeAffinity{
+								RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+									NodeSelectorTerms: []corev1.NodeSelectorTerm{
+										{
+											MatchFields: []corev1.NodeSelectorRequirement{
+												{
+													Key:      "metadata.name",
+													Operator: corev1.NodeSelectorOpIn,
+													Values:   []string{tt.expectedTargetNode},
+												},
+											},
+										},
+									},
+								},
+							},
+						}
+						if diff := cmp.Diff(wantAffinity, pod.Spec.Affinity); diff != "" {
+							t.Errorf("Pod affinity mismatch (-want +got):\n%s", diff)
+						}
 					}
 					if tt.expectedPodImage != "" && pod.Spec.Containers[0].Image != tt.expectedPodImage {
 						t.Errorf("Expected pod image '%s', got '%s'", tt.expectedPodImage, pod.Spec.Containers[0].Image)

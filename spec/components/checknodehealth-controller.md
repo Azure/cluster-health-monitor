@@ -6,6 +6,8 @@ This component is a Kubernetes controller that runs on-demand health checks agai
 
 A CNH is one-shot: once it finishes, it is not run again.
 
+Checker pods target `spec.nodeRef.name` through required node affinity matching the Node's `metadata.name`, not through a preset pod `spec.nodeName`. The scheduler therefore enforces resource availability and scheduling constraints, including taints. A pod that cannot be scheduled on the target node remains Pending until the check times out; it cannot move to another node.
+
 ## 2. How to run it
 
 ### Command line
