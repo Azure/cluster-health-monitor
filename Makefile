@@ -108,6 +108,8 @@ kind-create-cluster:
 		echo "Configuring CoreDNS with 2 replicas spread across nodes"; \
 		kubectl --context kind-$(KIND_CLUSTER_NAME) patch deployment coredns -n kube-system -p '{"spec":{"replicas":2,"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":0,"maxUnavailable":1}},"template":{"spec":{"affinity":{"podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"labelSelector":{"matchLabels":{"k8s-app":"kube-dns"}},"topologyKey":"kubernetes.io/hostname"}]}}}}}}'; \
 		kubectl --context kind-$(KIND_CLUSTER_NAME) rollout status deployment coredns -n kube-system --timeout=120s; \
+		: "AKS does not expose control-plane nodes; make all Kind nodes available for checker pods without production tolerations"; \
+		kubectl --context kind-$(KIND_CLUSTER_NAME) taint nodes -l node-role.kubernetes.io/control-plane node-role.kubernetes.io/control-plane:NoSchedule-; \
 	fi
 
 .PHONY: kind-build-image

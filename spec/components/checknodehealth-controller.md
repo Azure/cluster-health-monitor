@@ -8,6 +8,8 @@ A CNH is one-shot: once it finishes, it is not run again.
 
 Checker pods target `spec.nodeRef.name` through required node affinity matching the Node's `metadata.name`, not through a preset pod `spec.nodeName`. The scheduler therefore enforces resource availability and scheduling constraints, including taints. A pod that cannot be scheduled on the target node remains Pending until the check times out; it cannot move to another node.
 
+The checker tolerates known `NoSchedule` taints for system nodes (`CriticalAddonsOnly`) and NVIDIA GPU nodes (`nvidia.com/gpu`). It also tolerates `CriticalAddonsOnly=true:NoExecute` to prevent eviction from system nodes with that taint. Other taints can still prevent scheduling. The Kind test setup removes the control-plane `NoSchedule` taint when creating the cluster rather than adding production tolerations for nodes that AKS does not expose.
+
 ## 2. How to run it
 
 ### Command line

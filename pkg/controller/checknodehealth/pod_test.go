@@ -13,6 +13,36 @@ import (
 	"k8s.io/utils/ptr"
 )
 
+func TestBuildHealthCheckPodTolerations(t *testing.T) {
+	reconciler, _, _ := setupTest()
+	pod, err := reconciler.buildHealthCheckPod(testCNH("cnh-taints"), checkerSpec{})
+	if err != nil {
+		t.Fatalf("buildHealthCheckPod returned error: %v", err)
+	}
+
+	want := []corev1.Toleration{
+		{
+			Key:      "CriticalAddonsOnly",
+			Operator: corev1.TolerationOpExists,
+			Effect:   corev1.TaintEffectNoSchedule,
+		},
+		{
+			Key:      "CriticalAddonsOnly",
+			Operator: corev1.TolerationOpEqual,
+			Value:    "true",
+			Effect:   corev1.TaintEffectNoExecute,
+		},
+		{
+			Key:      string(nvidiaGPUResourceName),
+			Operator: corev1.TolerationOpExists,
+			Effect:   corev1.TaintEffectNoSchedule,
+		},
+	}
+	if diff := cmp.Diff(want, pod.Spec.Tolerations); diff != "" {
+		t.Errorf("pod tolerations mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestGenerateHealthCheckPodName(t *testing.T) {
 	tests := []struct {
 		name        string

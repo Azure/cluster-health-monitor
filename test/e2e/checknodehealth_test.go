@@ -22,6 +22,26 @@ const (
 	checkerNamespace = "kube-system"
 )
 
+func expectedCheckerNodeAffinity(nodeName string) *corev1.Affinity {
+	return &corev1.Affinity{
+		NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+				NodeSelectorTerms: []corev1.NodeSelectorTerm{
+					{
+						MatchFields: []corev1.NodeSelectorRequirement{
+							{
+								Key:      "metadata.name",
+								Operator: corev1.NodeSelectorOpIn,
+								Values:   []string{nodeName},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
 // Helper functions for CheckNodeHealth CR operations using controller-runtime client
 func createCheckNodeHealthCR(ctx context.Context, k8sClient client.Client, name, nodeName string) error {
 	cnh := &chmv1alpha1.CheckNodeHealth{
@@ -271,10 +291,8 @@ var _ = Describe("CheckNodeHealth Controller", Serial, Ordered, ContinueOnFailur
 
 	It("should handle pod timeout correctly", func() {
 		By("Creating a fake Node object so the checker pod stays Pending until PodTimeout")
-		// The node must exist as a Node object (but have no kubelet) so the pod is
-		// scheduled and remains Pending. Targeting a truly non-existent node causes
-		// the pod garbage collector to mark the orphaned pod Failed within ~1 minute,
-		// which completes the check as Unknown before PodTimeout (2m) is reached.
+		// A fake node with no kubelet or allocatable pod capacity keeps the checker
+		// unscheduled and Pending until the controller's timeout.
 		fakeNodeName := fmt.Sprintf("fake-node-timeout-test-%d", time.Now().Unix())
 		fakeNode := &corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{
@@ -300,17 +318,16 @@ var _ = Describe("CheckNodeHealth Controller", Serial, Ordered, ContinueOnFailur
 		GinkgoWriter.Printf("Created CheckNodeHealth CR: %s for fake node: %s\n", cnhName, fakeNodeName)
 
 		By("Verifying that a health check pod is created")
-		Eventually(func() bool {
+		Eventually(func(g Gomega) {
 			podList, err := clientset.CoreV1().Pods(checkerNamespace).List(ctx, metav1.ListOptions{
 				LabelSelector: fmt.Sprintf("%s=%s", checknodehealth.CheckNodeHealthLabel, cnhName),
 			})
-			if err != nil || len(podList.Items) == 0 {
-				return false
-			}
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(podList.Items).To(HaveLen(1))
 			pod := &podList.Items[0]
-			// Verify pod is bound to the fake node
-			return pod.Spec.NodeName == fakeNodeName
-		}, "30s", "2s").Should(BeTrue(), "Health check pod was not created")
+			g.Expect(pod.Spec.NodeName).To(BeEmpty())
+			g.Expect(pod.Spec.Affinity).To(Equal(expectedCheckerNodeAffinity(fakeNodeName)))
+		}, "30s", "2s").Should(Succeed(), "Health check pod was not created with affinity for the fake node")
 
 		By("Verifying pod remains stuck in Pending phase")
 		Consistently(func() corev1.PodPhase {
@@ -461,7 +478,7 @@ var _ = Describe("CheckNodeHealth Controller", Serial, Ordered, ContinueOnFailur
 
 	It("should not act on Windows nodes", func() {
 		// The cluster health monitor only supports Linux. The checker pod runs a Linux
-		// binary and is force-scheduled via NodeName, so on a Windows node it would be
+		// binary and targets a specific node, so on a Windows node it would be
 		// stuck Pending, time out, and deterministically flag NodeHealthy=False on an
 		// otherwise-healthy node. The controller must skip Windows nodes entirely: no
 		// checker pod, and no NodeHealthy condition on the node.
@@ -553,16 +570,17 @@ var _ = Describe("CheckNodeHealth Controller", Serial, Ordered, ContinueOnFailur
 		GinkgoWriter.Printf("Created CheckNodeHealth CR: %s with non-existent node\n", cnhName)
 
 		By("Waiting for health check pod to be created and stuck in Pending")
-		Eventually(func() bool {
+		Eventually(func(g Gomega) {
 			podList, err := clientset.CoreV1().Pods(checkerNamespace).List(ctx, metav1.ListOptions{
 				LabelSelector: fmt.Sprintf("%s=%s", checknodehealth.CheckNodeHealthLabel, cnhName),
 			})
-			if err != nil || len(podList.Items) == 0 {
-				return false
-			}
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(podList.Items).To(HaveLen(1))
 			pod := &podList.Items[0]
-			return pod.Spec.NodeName == nonExistentNode && pod.Status.Phase == corev1.PodPending
-		}, "10s", "1s").Should(BeTrue(), "Health check pod was not created or not in Pending state")
+			g.Expect(pod.Spec.NodeName).To(BeEmpty())
+			g.Expect(pod.Spec.Affinity).To(Equal(expectedCheckerNodeAffinity(nonExistentNode)))
+			g.Expect(pod.Status.Phase).To(Equal(corev1.PodPending))
+		}, "10s", "1s").Should(Succeed(), "Health check pod was not created or not in Pending state")
 
 		By("Deleting the CheckNodeHealth CR before pod timeout triggers")
 		err = deleteCheckNodeHealthCR(ctx, k8sClient, cnhName)

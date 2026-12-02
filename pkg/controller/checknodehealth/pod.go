@@ -164,9 +164,19 @@ func (r *CheckNodeHealthReconciler) buildHealthCheckPod(cnh *chmv1alpha1.CheckNo
 			Tolerations: []corev1.Toleration{
 				{
 					Key:      "CriticalAddonsOnly",
+					Operator: corev1.TolerationOpExists,
+					Effect:   corev1.TaintEffectNoSchedule,
+				},
+				{
+					Key:      "CriticalAddonsOnly",
 					Operator: corev1.TolerationOpEqual,
 					Value:    "true",
 					Effect:   corev1.TaintEffectNoExecute,
+				},
+				{
+					Key:      string(nvidiaGPUResourceName),
+					Operator: corev1.TolerationOpExists,
+					Effect:   corev1.TaintEffectNoSchedule,
 				},
 			},
 			Containers: []corev1.Container{

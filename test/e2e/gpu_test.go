@@ -151,7 +151,7 @@ var _ = Describe("GPU CheckNodeHealth flow on Kind", Serial, Ordered, func() {
 		Expect(ok).To(BeTrue(), "expected a checker pod, got %T", event.Object)
 
 		By("Verifying the checker pod requests no GPUs and sets no GPU limits")
-		Expect(pod.Spec.NodeName).To(Equal(nodeName))
+		Expect(pod.Spec.Affinity).To(Equal(expectedCheckerNodeAffinity(nodeName)))
 		Expect(pod.Spec.Containers).To(HaveLen(1))
 		container := pod.Spec.Containers[0]
 		Expect(container.Resources.Requests).NotTo(HaveKey(nvidiaGPUResource))
