@@ -240,11 +240,18 @@ check; updates always start from the repository's default branch. The workflow
 does not run updates on pull request events.
 
 No PR is created without a dependency diff. Each run uses a new automation
-branch rather than refreshing an earlier PR; pending PRs can therefore overlap.
+branch rather than refreshing an earlier PR. After successfully publishing the
+new draft, it closes all older open PRs targeting the default branch from
+matching same-repository automation branches and deletes their branches.
+This includes ready-for-review PRs, so only the latest automation PR remains
+open. Each new run starts from the default branch and recomputes all required
+updates rather than incorporating manual changes from older PRs. If validation
+or publication fails, or no new PR is created, existing PRs are retained.
 The [branch cleanup workflow](../.github/workflows/go-security-branch-cleanup.yml)
 deletes matching same-repository automation branches after their PRs merge,
 using a job-scoped `GITHUB_TOKEN` with **Contents: write** and without checking
-out or executing PR code. PRs closed without merging retain their branches.
+out or executing PR code. PRs manually closed without merging retain their
+branches; superseded PR branches are deleted by the publisher as described above.
 Unfixed alerts,
 replaced modules, and unsupported manifests are reported
 for manual attention. Go standard-library/toolchain and container-image fixes

@@ -129,6 +129,7 @@ jobs:
             --candidate "$RUNNER_TEMP/go-security-candidate" \
             --report "$RUNNER_TEMP/go-security-updates.md"
       - name: Create draft PR on a unique branch
+        id: draft
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8
         with:
           token: ${{ secrets.GO_SECURITY_UPDATES_TOKEN }}
@@ -146,6 +147,25 @@ jobs:
             go.sum
             test/e2e/testdata/fake-device-plugin/go.mod
             test/e2e/testdata/fake-device-plugin/go.sum
+      - name: Drop superseded automation PRs and their branches
+        if: steps.draft.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GO_SECURITY_UPDATES_TOKEN }}
+          CURRENT_PR: ${{ steps.draft.outputs.pull-request-number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          previous_prs=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" \
+            --jq '.[] | [.number, .head.ref, .head.repo.full_name, .base.ref] | @tsv')
+          while IFS=$'\t' read -r number branch repository base; do
+            if [[ "$number" == "$CURRENT_PR" || "$repository" != "$GITHUB_REPOSITORY" || "$base" != "$DEFAULT_BRANCH" ]]; then
+              continue
+            fi
+            if [[ ! "$number" =~ ^[0-9]+$ || ! "$branch" =~ ^automation/go-security-updates-[0-9]+-[0-9]+$ || "$branch" == "$DEFAULT_BRANCH" ]]; then
+              continue
+            fi
+            gh pr close "$number" --repo "$GITHUB_REPOSITORY" --delete-branch
+          done <<< "$previous_prs"
       - name: Publish update summary
         if: always()
         run: |
