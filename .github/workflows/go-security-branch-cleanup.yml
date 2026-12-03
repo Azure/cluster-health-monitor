@@ -1,0 +1,35 @@
+name: Delete merged Go security update branch
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: read
+
+jobs:
+  delete-merged-branch:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'automation/go-security-updates-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Delete only the merged automation branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ ! "$BRANCH" =~ ^automation/go-security-updates-[0-9]+-[0-9]+$ || "$BRANCH" == "$DEFAULT_BRANCH" ]]; then
+            echo "::error::Refusing to delete an unexpected branch."
+            exit 1
+          fi
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/$BRANCH" --jq '.[].ref')
+          if ! grep -Fxq "refs/heads/$BRANCH" <<< "$refs"; then
+            echo "Merged automation branch is already deleted."
+            exit 0
+          fi
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH"
