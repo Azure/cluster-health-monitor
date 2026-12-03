@@ -132,7 +132,9 @@ checks open Dependabot alerts and maintains one draft PR on
 `automation/go-security-updates`. It updates the root module and the fake device
 plugin module to the highest minimum patched version required by their alerts,
 without downgrading already-newer dependencies. It runs `go mod tidy` and both
-modules' unit tests before publishing. Failed API requests, dependency resolution,
+modules' unit tests before publishing. Verification accepts alerted dependencies
+removed from the module graph by these updates, while still checking patched
+versions for those that remain. Failed API requests, dependency resolution,
 or tests fail the workflow rather than publishing an unvalidated update.
 
 To enable it, merge the workflow and add a repository Actions secret named

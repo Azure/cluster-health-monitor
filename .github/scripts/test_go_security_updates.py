@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -74,14 +75,17 @@ class SecurityUpdatesTest(unittest.TestCase):
         ]:
             with self.subTest(current=current):
                 go.reset_mock()
-                go.return_value = current
+                go.side_effect = [current, "example.com/module\n", current]
                 apply_updates(copy.deepcopy(updates), Path("/repo"))
                 self.assertTrue(all(call.args[0] == "list" for call in go.call_args_list))
 
     @patch("go_security_updates.go")
     def test_updates_then_tidies_and_verifies(self, go):
         updates, _ = plan_updates([alert()])
-        go.side_effect = ['{"Version": "v1.0.0"}', "", "", '{"Version": "v1.2.3"}']
+        go.side_effect = [
+            '{"Version": "v1.0.0"}', "", "", "example.com/module\n",
+            '{"Version": "v1.2.3"}',
+        ]
         apply_updates(updates, Path("/repo"))
         self.assertEqual(go.call_args_list[1].args, ("get", "example.com/module@v1.2.3"))
         self.assertEqual(go.call_args_list[2].args, ("mod", "tidy"))
@@ -89,9 +93,65 @@ class SecurityUpdatesTest(unittest.TestCase):
     @patch("go_security_updates.go")
     def test_fails_if_resolution_undoes_a_fix(self, go):
         updates, _ = plan_updates([alert()])
-        go.side_effect = ['{"Version": "v1.0.0"}', "", "", '{"Version": "v1.0.0"}']
+        go.side_effect = [
+            '{"Version": "v1.0.0"}', "", "", "example.com/module\n",
+            '{"Version": "v1.0.0"}',
+        ]
         with self.assertRaisesRegex(RuntimeError, "still below v1.2.3"):
             apply_updates(updates, Path("/repo"))
+
+    @patch("go_security_updates.go")
+    def test_propagates_module_graph_failures(self, go):
+        updates, _ = plan_updates([alert()])
+        failure = subprocess.CalledProcessError(1, ["go", "list", "-m", "all"])
+        go.side_effect = ['{"Version": "v1.0.0"}', "", "", failure]
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            apply_updates(updates, Path("/repo"))
+        self.assertIs(raised.exception, failure)
+
+    def test_real_go_accepts_removal_of_an_alerted_transitive_dependency(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            proxy = root / "proxy"
+            for name in ("example.com/module", "example.com/transitive"):
+                versions = proxy / name / "@v"
+                versions.mkdir(parents=True)
+                for version in ("v1.0.0", "v1.2.3"):
+                    module = f"module {name}\n\ngo 1.20\n"
+                    source = "package dependency\n"
+                    if name == "example.com/module" and version == "v1.0.0":
+                        module += "\nrequire example.com/transitive v1.0.0\n"
+                        source += 'import _ "example.com/transitive"\n'
+                    (versions / f"{version}.mod").write_text(module)
+                    (versions / f"{version}.info").write_text(json.dumps({
+                        "Version": version, "Time": "2026-01-01T00:00:00Z",
+                    }))
+                    with zipfile.ZipFile(versions / f"{version}.zip", "w") as archive:
+                        prefix = f"{name}@{version}/"
+                        archive.writestr(prefix + "go.mod", module)
+                        archive.writestr(prefix + "dependency.go", source)
+                (versions / "list").write_text("v1.0.0\nv1.2.3\n")
+            (root / "go.mod").write_text(
+                "module example.com/consumer\n\ngo 1.20\n\n"
+                "require example.com/module v1.0.0\n\n"
+                "require example.com/transitive v1.0.0 // indirect\n"
+            )
+            (root / "main.go").write_text(
+                'package consumer\nimport _ "example.com/module"\n'
+            )
+            transitive = alert(2)
+            transitive["dependency"]["package"]["name"] = "example.com/transitive"
+            updates, _ = plan_updates([alert(), transitive])
+            with patch.dict(os.environ, {
+                "GOPROXY": proxy.as_uri(), "GOSUMDB": "off", "GOWORK": "off",
+                "GOTOOLCHAIN": "local", "GOMODCACHE": str(root / "cache"),
+                "GOFLAGS": "",
+            }):
+                results = apply_updates(updates, root)
+            manifest = (root / "go.mod").read_text()
+            self.assertIn("example.com/module v1.2.3", manifest)
+            self.assertNotIn("example.com/transitive", manifest)
+            self.assertTrue(any("removed from the module graph" in result for result in results))
 
     def test_real_go_updates_both_modules_without_downgrading(self):
         with tempfile.TemporaryDirectory() as temporary:

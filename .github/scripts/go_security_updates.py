@@ -91,9 +91,18 @@ def apply_updates(updates, root):
     for manifest in sorted(changed):
         go("mod", "tidy", cwd=root / Path(manifest).parent)
     # Later updates and tidy must not undo an earlier fix.
+    selected_modules = {}
     for (manifest, module), update in sorted(updates.items()):
+        directory = root / Path(manifest).parent
+        if manifest not in selected_modules:
+            selected_modules[manifest] = set(
+                go("list", "-m", "-f", "{{.Path}}", "all", cwd=directory).splitlines()
+            )
+        if module not in selected_modules[manifest]:
+            results.append(f"- `{manifest}` / `{module}`: removed from the module graph.")
+            continue
         current = json.loads(
-            go("list", "-m", "-json", module, cwd=root / Path(manifest).parent)
+            go("list", "-m", "-json", module, cwd=directory)
         )
         if "Replace" not in current and version_key(current["Version"]) < version_key(update["version"]):
             raise RuntimeError(f"{manifest}: {module} is still below {update['version']}")
