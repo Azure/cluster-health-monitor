@@ -124,3 +124,36 @@ See:
 - [Controller RBAC generation instructions](../pkg/controller/README.md)
 
 Regenerate derived files when changing API types or kubebuilder RBAC annotations.
+
+## Automated Go security updates
+
+The [Go security updates workflow](../.github/workflows/go-security-updates.yml)
+checks open Dependabot alerts and maintains one draft PR on
+`automation/go-security-updates`. It updates the root module and the fake device
+plugin module to the highest minimum patched version required by their alerts,
+without downgrading already-newer dependencies. It runs `go mod tidy` and both
+modules' unit tests before publishing. Failed API requests, dependency resolution,
+or tests fail the workflow rather than publishing an unvalidated update.
+
+To enable it, merge the workflow and add a repository Actions secret named
+`GO_SECURITY_UPDATES_TOKEN`. Use a fine-grained personal access token restricted
+to this repository, with **Dependabot alerts: read**, **Contents: read and write**,
+and **Pull requests: read and write**. Follow the organization's token approval
+policy. Do not use the default `GITHUB_TOKEN`: it cannot read Dependabot alerts,
+and PRs it creates normally do not trigger downstream CI. This setup does not
+change the repository's existing Dependabot configuration.
+
+The default schedule is Monday at 09:00 UTC. Change `on.schedule[].cron` in the
+workflow to configure the cadence; GitHub Actions does not support repository
+variables in cron expressions. Scheduled runs start only from the default
+branch. Use **Actions > Go security updates > Run workflow** for an on-demand
+check; updates always start from the repository's default branch. The workflow
+does not run updates on pull request events.
+
+No PR is created without a dependency diff. Subsequent runs refresh the same
+automation branch and keep its PR in draft; do not make manual changes on that
+branch. The workflow closes its existing PR if no update remains. Unfixed alerts,
+replaced modules, and unsupported manifests are reported
+for manual attention. Go standard-library/toolchain and container-image fixes
+are outside this workflow's scope. Review Go directive changes, transitive
+updates, and CI results before merging; the workflow never merges PRs.
