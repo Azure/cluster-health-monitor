@@ -169,6 +169,23 @@ policy. Do not use the default `GITHUB_TOKEN`: it cannot read Dependabot alerts,
 and PRs it creates normally do not trigger downstream CI. This setup does not
 change the repository's existing Dependabot configuration.
 
+Credential-bearing work is isolated on fresh GitHub-hosted runners: one job
+retrieves alerts, and another publishes the PR. Neither installs Go dependencies
+or runs their code. The update/test job has only the read-only `GITHUB_TOKEN`
+and never receives `GO_SECURITY_UPDATES_TOKEN`.
+
+The update and publishing jobs use the default-branch commit recorded by the
+alert-retrieval job.
+After successful scans and tests, the update job uploads the four dependency
+files and the report as a short-lived artifact. The publishing job downloads it
+outside the checkout and validates the complete file allowlist, rejecting
+symlinks, special files, and missing or unexpected files before copying anything.
+It never executes code from that artifact. Keep branch protection and required
+PR checks enabled: artifacts are treated as untrusted proposed dependency
+changes, not authorization to modify arbitrary repository files. Give the PAT
+an expiration and rotate it according to organization policy; a short-lived
+GitHub App token is preferable if the repository has suitable App infrastructure.
+
 The default schedule is daily at 09:00 UTC. Change `on.schedule[].cron` in the
 [workflow](../.github/workflows/go-security-updates.yml) to configure the cadence:
 
@@ -206,5 +223,5 @@ To run the planner tests locally (including an offline scanner integration test)
 
 ```bash
 go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
-python3 -m unittest discover -s .github/scripts -p 'test_go_security_updates.py' -v
+python3 -m unittest discover -s .github/scripts -p 'test_go_security_*.py' -v
 ```

@@ -8,8 +8,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/go-security-updates.yml
-      - .github/scripts/go_security_updates.py
-      - .github/scripts/test_go_security_updates.py
+      - .github/scripts/*go_security*.py
 
 permissions:
   contents: read
@@ -32,24 +31,22 @@ jobs:
       - name: Install vulnerability scanner
         run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
       - name: Test dependency update planner
-        run: python3 -m unittest discover -s .github/scripts -p 'test_go_security_updates.py' -v
+        run: python3 -m unittest discover -s .github/scripts -p 'test_go_security_*.py' -v
 
-  update:
+  prepare:
     if: github.event_name != 'pull_request'
     needs: test-planner
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    outputs:
+      base-sha: ${{ steps.base.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            test/e2e/testdata/fake-device-plugin/go.sum
+      - name: Record trusted base commit
+        id: base
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Read open Dependabot alerts
         env:
           GH_TOKEN: ${{ secrets.GO_SECURITY_UPDATES_TOKEN }}
@@ -61,13 +58,40 @@ jobs:
           gh api --paginate --slurp \
             "repos/$GITHUB_REPOSITORY/dependabot/alerts?state=open&per_page=100" \
             > "$RUNNER_TEMP/go-security-alerts.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: go-security-alerts
+          path: ${{ runner.temp }}/go-security-alerts.json
+          if-no-files-found: error
+          retention-days: 1
+
+  update:
+    if: github.event_name != 'pull_request'
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.base-sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            test/e2e/testdata/fake-device-plugin/go.sum
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: go-security-alerts
+          path: ${{ runner.temp }}/go-security-alerts
       - name: Install vulnerability scanner
         run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
       - name: Scan modules, apply patched dependencies, and repair new vulnerabilities
         id: update
         run: |
           python3 .github/scripts/go_security_updates.py \
-            --alerts "$RUNNER_TEMP/go-security-alerts.json" \
+            --alerts "$RUNNER_TEMP/go-security-alerts/go-security-alerts.json" \
             --report "$RUNNER_TEMP/go-security-updates.md"
           if git diff --quiet -- go.mod go.sum '**/go.mod' '**/go.sum'; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -79,6 +103,46 @@ jobs:
         run: |
           make test-unit
           (cd test/e2e/testdata/fake-device-plugin && go test -race ./...)
+      - name: Stage dependency-only publication artifact
+        run: |
+          mkdir -p "$RUNNER_TEMP/go-security-candidate/test/e2e/testdata/fake-device-plugin"
+          cp go.mod go.sum "$RUNNER_TEMP/go-security-candidate/"
+          cp test/e2e/testdata/fake-device-plugin/go.mod \
+            test/e2e/testdata/fake-device-plugin/go.sum \
+            "$RUNNER_TEMP/go-security-candidate/test/e2e/testdata/fake-device-plugin/"
+          cp "$RUNNER_TEMP/go-security-updates.md" "$RUNNER_TEMP/go-security-candidate/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: go-security-candidate
+          path: ${{ runner.temp }}/go-security-candidate/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+      - name: Publish update summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/go-security-updates.md" ]; then
+            cat "$RUNNER_TEMP/go-security-updates.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: [prepare, update]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.base-sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: go-security-candidate
+          path: ${{ runner.temp }}/go-security-candidate
+      - name: Validate publication files without executing dependency code
+        run: |
+          python3 .github/scripts/prepare_go_security_publication.py \
+            --candidate "$RUNNER_TEMP/go-security-candidate" \
+            --report "$RUNNER_TEMP/go-security-updates.md"
       - name: Create or update draft PR
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8
         with:
