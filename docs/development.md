@@ -128,14 +128,38 @@ Regenerate derived files when changing API types or kubebuilder RBAC annotations
 ## Automated Go security updates
 
 The [Go security updates workflow](../.github/workflows/go-security-updates.yml)
-checks open Dependabot alerts and maintains one draft PR on
+scans Go dependencies, reads open Dependabot alerts, and maintains one draft PR on
 `automation/go-security-updates`. It updates the root module and the fake device
-plugin module to the highest minimum patched version required by their alerts,
+plugin module to the highest patched version required by the scan findings and alerts,
 without downgrading already-newer dependencies. It runs `go mod tidy` and both
 modules' unit tests before publishing. Verification accepts alerted dependencies
 removed from the module graph by these updates, while still checking patched
 versions for those that remain. Failed API requests, dependency resolution,
 or tests fail the workflow rather than publishing an unvalidated update.
+Stale alerts for dependencies already absent from the module graph are reported
+and skipped without modifying dependencies.
+
+The workflow installs `govulncheck` v1.1.4 and scans both modules at module level
+before and after updates, including dependencies whose vulnerable code is not
+called. Fixable findings from the initial scan drive updates even when no
+Dependabot alert exists. They are combined with alert-driven updates, selecting
+the highest required patched version per module. Pre-existing findings without
+a usable dependency fix (including toolchain findings) are reported for manual
+attention without blocking unrelated fixes.
+
+Findings are compared by manifest, module, and Go advisory ID (with CVE
+aliases included in reports). Newly introduced known vulnerabilities trigger further dependency
+updates to the scanner's patched versions, followed by another scan. This repair
+loop permits up to three rounds and preserves the original patched-version
+requirements. Both modules' unit tests run after the final repairs.
+
+Scanner/database failures, newly introduced vulnerabilities without an available
+compatible fix, and findings remaining after three rounds fail the workflow
+without publishing a PR. The run summary reports remediation blockers.
+Standard-library/toolchain findings introduced by an update also block
+publication but require manual remediation. Container vulnerabilities are not
+covered by this dependency scan. This checks known vulnerabilities in the Go
+vulnerability database, not undisclosed vulnerabilities.
 
 To enable it, merge the workflow and add a repository Actions secret named
 `GO_SECURITY_UPDATES_TOKEN`. Use a fine-grained personal access token restricted
@@ -145,10 +169,28 @@ policy. Do not use the default `GITHUB_TOKEN`: it cannot read Dependabot alerts,
 and PRs it creates normally do not trigger downstream CI. This setup does not
 change the repository's existing Dependabot configuration.
 
-The default schedule is Monday at 09:00 UTC. Change `on.schedule[].cron` in the
-workflow to configure the cadence; GitHub Actions does not support repository
-variables in cron expressions. Scheduled runs start only from the default
-branch. Use **Actions > Go security updates > Run workflow** for an on-demand
+The default schedule is daily at 09:00 UTC. Change `on.schedule[].cron` in the
+[workflow](../.github/workflows/go-security-updates.yml) to configure the cadence:
+
+```yaml
+on:
+  schedule:
+    - cron: "0 9 * * *" # Daily at 09:00 UTC
+```
+
+Other example schedules (all in UTC):
+
+| Frequency | Cron expression |
+| --- | --- |
+| Monday at 09:00 | `0 9 * * 1` |
+| Monday and Thursday at 09:00 | `0 9 * * 1,4` |
+| Every six hours | `0 */6 * * *` |
+
+Merge schedule changes into the repository's default branch for them to take
+effect. GitHub Actions does not support repository variables in cron expressions,
+and scheduled runs may be delayed during periods of high load.
+
+Use **Actions > Go security updates > Run workflow** for an on-demand
 check; updates always start from the repository's default branch. The workflow
 does not run updates on pull request events.
 
@@ -159,3 +201,10 @@ replaced modules, and unsupported manifests are reported
 for manual attention. Go standard-library/toolchain and container-image fixes
 are outside this workflow's scope. Review Go directive changes, transitive
 updates, and CI results before merging; the workflow never merges PRs.
+
+To run the planner tests locally (including an offline scanner integration test):
+
+```bash
+go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+python3 -m unittest discover -s .github/scripts -p 'test_go_security_updates.py' -v
+```

@@ -3,7 +3,7 @@ name: Go security updates
 on:
   schedule:
     # Configurable schedule, in UTC. Scheduled runs use the default branch.
-    - cron: "0 9 * * 1"
+    - cron: "0 9 * * *"
   workflow_dispatch:
   pull_request:
     paths:
@@ -29,6 +29,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - name: Install vulnerability scanner
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
       - name: Test dependency update planner
         run: python3 -m unittest discover -s .github/scripts -p 'test_go_security_updates.py' -v
 
@@ -59,7 +61,9 @@ jobs:
           gh api --paginate --slurp \
             "repos/$GITHUB_REPOSITORY/dependabot/alerts?state=open&per_page=100" \
             > "$RUNNER_TEMP/go-security-alerts.json"
-      - name: Apply minimum patched dependency versions
+      - name: Install vulnerability scanner
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+      - name: Scan modules, apply patched dependencies, and repair new vulnerabilities
         id: update
         run: |
           python3 .github/scripts/go_security_updates.py \
