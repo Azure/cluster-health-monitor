@@ -188,7 +188,9 @@ not. Automatic `setup-go` caching remains disabled as an additional precaution.
 This isolation does not make arbitrary dependency code trustworthy.
 
 Credential-bearing coordinator jobs run on fresh GitHub-hosted runners and do
-not execute dependency code. The coordinator waits up to 50 minutes for exactly
+not execute dependency code. The waiting job checks out `github.workflow_sha`
+to execute orchestration code from the running workflow's commit, rather than
+executing code selected by a cross-job output. The coordinator waits up to 50 minutes for exactly
 one worker run, verifying its branch, commit, event, workflow, repository, first
 attempt, and successful completion before publication. Duplicate runs,
 provenance mismatches, failures, and timeouts block publication. Review worker
