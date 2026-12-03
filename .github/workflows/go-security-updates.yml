@@ -8,6 +8,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/go-security-updates.yml
+      - .github/workflows/go-security-update-worker.yml
       - .github/scripts/*go_security*.py
 
 permissions:
@@ -19,6 +20,7 @@ concurrency:
 
 jobs:
   test-planner:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,10 +37,10 @@ jobs:
 
   prepare:
     if: github.event_name != 'pull_request'
-    needs: test-planner
     runs-on: ubuntu-latest
     outputs:
       base-sha: ${{ steps.base.outputs.sha }}
+      worker-branch: ${{ steps.base.outputs.branch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,13 +48,15 @@ jobs:
           persist-credentials: false
       - name: Record trusted base commit
         id: base
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "branch=automation/go-security-validation-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
       - name: Read open Dependabot alerts
         env:
           GH_TOKEN: ${{ secrets.GO_SECURITY_UPDATES_TOKEN }}
         run: |
           if [ -z "$GH_TOKEN" ]; then
-            echo "::error::Set GO_SECURITY_UPDATES_TOKEN with Dependabot alerts read, Contents write, and Pull requests write permissions."
+            echo "::error::Set GO_SECURITY_UPDATES_TOKEN with Dependabot alerts read, Contents write, Pull requests write, and Actions write permissions."
             exit 1
           fi
           gh api --paginate --slurp \
@@ -64,69 +68,50 @@ jobs:
           path: ${{ runner.temp }}/go-security-alerts.json
           if-no-files-found: error
           retention-days: 1
+      - name: Create copy branch and dispatch branch-scoped worker
+        env:
+          GH_TOKEN: ${{ secrets.GO_SECURITY_UPDATES_TOKEN }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          WORKER_BRANCH: ${{ steps.base.outputs.branch }}
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f "ref=refs/heads/$WORKER_BRANCH" -f "sha=$BASE_SHA"
+          gh api --method POST \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/go-security-update-worker.yml/dispatches" \
+            -f "ref=$WORKER_BRANCH" \
+            -f "inputs[parent-run-id]=$GITHUB_RUN_ID" \
+            -f "inputs[parent-run-attempt]=$GITHUB_RUN_ATTEMPT"
 
-  update:
+  await-worker:
     if: github.event_name != 'pull_request'
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run-id: ${{ steps.worker.outputs.run-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.base-sha }}
           persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version-file: go.mod
-          cache: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: go-security-alerts
-          path: ${{ runner.temp }}/go-security-alerts
-      - name: Install vulnerability scanner
-        run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
-      - name: Scan modules, apply patched dependencies, and repair new vulnerabilities
-        id: update
-        run: |
-          python3 .github/scripts/go_security_updates.py \
-            --alerts "$RUNNER_TEMP/go-security-alerts/go-security-alerts.json" \
-            --report "$RUNNER_TEMP/go-security-updates.md"
-          if git diff --quiet -- go.mod go.sum '**/go.mod' '**/go.sum'; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Run unit tests
-        if: steps.update.outputs.changed == 'true'
-        run: |
-          make test-unit
-          (cd test/e2e/testdata/fake-device-plugin && go test -race ./...)
-      - name: Stage dependency-only publication artifact
-        run: |
-          mkdir -p "$RUNNER_TEMP/go-security-candidate/test/e2e/testdata/fake-device-plugin"
-          cp go.mod go.sum "$RUNNER_TEMP/go-security-candidate/"
-          cp test/e2e/testdata/fake-device-plugin/go.mod \
-            test/e2e/testdata/fake-device-plugin/go.sum \
-            "$RUNNER_TEMP/go-security-candidate/test/e2e/testdata/fake-device-plugin/"
-          cp "$RUNNER_TEMP/go-security-updates.md" "$RUNNER_TEMP/go-security-candidate/"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: go-security-candidate
-          path: ${{ runner.temp }}/go-security-candidate/
-          if-no-files-found: error
-          include-hidden-files: true
-          retention-days: 1
-      - name: Publish update summary
-        if: always()
-        run: |
-          if [ -f "$RUNNER_TEMP/go-security-updates.md" ]; then
-            cat "$RUNNER_TEMP/go-security-updates.md" >> "$GITHUB_STEP_SUMMARY"
-          fi
+      - name: Await successful worker on the expected branch and commit
+        id: worker
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKER_BRANCH: ${{ needs.prepare.outputs.worker-branch }}
+          BASE_SHA: ${{ needs.prepare.outputs.base-sha }}
+        run: python3 .github/scripts/wait_go_security_worker.py
 
   publish:
     if: github.event_name != 'pull_request'
-    needs: [prepare, update]
+    needs: [prepare, await-worker]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -136,6 +121,8 @@ jobs:
         with:
           name: go-security-candidate
           path: ${{ runner.temp }}/go-security-candidate
+          run-id: ${{ needs.await-worker.outputs.run-id }}
+          github-token: ${{ github.token }}
       - name: Validate publication files without executing dependency code
         run: |
           python3 .github/scripts/prepare_go_security_publication.py \
@@ -165,3 +152,20 @@ jobs:
           if [ -f "$RUNNER_TEMP/go-security-updates.md" ]; then
             cat "$RUNNER_TEMP/go-security-updates.md" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  cleanup:
+    if: always() && github.event_name != 'pull_request' && needs.prepare.outputs.worker-branch != ''
+    needs: [prepare, await-worker, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete the temporary validation branch
+        env:
+          GH_TOKEN: ${{ secrets.GO_SECURITY_UPDATES_TOKEN }}
+          WORKER_BRANCH: ${{ needs.prepare.outputs.worker-branch }}
+        run: |
+          expected="automation/go-security-validation-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [ "$WORKER_BRANCH" != "$expected" ]; then
+            echo "::error::Refusing to delete an unexpected branch."
+            exit 1
+          fi
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$WORKER_BRANCH"

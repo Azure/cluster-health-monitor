@@ -1,0 +1,92 @@
+name: Go security update worker
+run-name: Go security worker for ${{ inputs.parent-run-id }}-${{ inputs.parent-run-attempt }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      parent-run-id:
+        description: Coordinator run containing the Dependabot alerts artifact
+        required: true
+        type: string
+      parent-run-attempt:
+        description: Coordinator attempt used to identify the temporary branch
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Require an explicitly branch-scoped worker run
+        env:
+          PARENT_RUN_ID: ${{ inputs.parent-run-id }}
+          PARENT_RUN_ATTEMPT: ${{ inputs.parent-run-attempt }}
+        run: |
+          if [[ ! "$PARENT_RUN_ID" =~ ^[0-9]+$ || ! "$PARENT_RUN_ATTEMPT" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid coordinator run identity."
+            exit 1
+          fi
+          expected="refs/heads/automation/go-security-validation-${PARENT_RUN_ID}-${PARENT_RUN_ATTEMPT}"
+          if [ "$GITHUB_REF" != "$expected" ]; then
+            echo "::error::Worker must run on its coordinator's temporary validation branch."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: go-security-alerts
+          path: ${{ runner.temp }}/go-security-alerts
+          run-id: ${{ inputs.parent-run-id }}
+          github-token: ${{ github.token }}
+      - name: Install vulnerability scanner
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+      - name: Test dependency update planner and publication validation
+        run: python3 -m unittest discover -s .github/scripts -p 'test_go_security_*.py' -v
+      - name: Scan modules, apply patched dependencies, and repair new vulnerabilities
+        id: update
+        run: |
+          python3 .github/scripts/go_security_updates.py \
+            --alerts "$RUNNER_TEMP/go-security-alerts/go-security-alerts.json" \
+            --report "$RUNNER_TEMP/go-security-updates.md"
+          if git diff --quiet -- go.mod go.sum '**/go.mod' '**/go.sum'; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run unit tests
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          make test-unit
+          (cd test/e2e/testdata/fake-device-plugin && go test -race ./...)
+      - name: Stage dependency-only publication artifact
+        run: |
+          mkdir -p "$RUNNER_TEMP/go-security-candidate/test/e2e/testdata/fake-device-plugin"
+          cp go.mod go.sum "$RUNNER_TEMP/go-security-candidate/"
+          cp test/e2e/testdata/fake-device-plugin/go.mod \
+            test/e2e/testdata/fake-device-plugin/go.sum \
+            "$RUNNER_TEMP/go-security-candidate/test/e2e/testdata/fake-device-plugin/"
+          cp "$RUNNER_TEMP/go-security-updates.md" "$RUNNER_TEMP/go-security-candidate/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: go-security-candidate
+          path: ${{ runner.temp }}/go-security-candidate/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+      - name: Publish worker summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/go-security-updates.md" ]; then
+            cat "$RUNNER_TEMP/go-security-updates.md" >> "$GITHUB_STEP_SUMMARY"
+          fi

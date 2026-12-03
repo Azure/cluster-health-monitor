@@ -164,20 +164,39 @@ vulnerability database, not undisclosed vulnerabilities.
 To enable it, merge the workflow and add a repository Actions secret named
 `GO_SECURITY_UPDATES_TOKEN`. Use a fine-grained personal access token restricted
 to this repository, with **Dependabot alerts: read**, **Contents: read and write**,
-and **Pull requests: read and write**. Follow the organization's token approval
+**Pull requests: read and write**, and **Actions: read and write** (to dispatch the
+worker workflow). Follow the organization's token approval
 policy. Do not use the default `GITHUB_TOKEN`: it cannot read Dependabot alerts,
 and PRs it creates normally do not trigger downstream CI. This setup does not
 change the repository's existing Dependabot configuration.
 
-Credential-bearing work is isolated on fresh GitHub-hosted runners: one job
-retrieves alerts, and another publishes the PR. Neither installs Go dependencies
-or runs their code. The update/test job has only the read-only `GITHUB_TOKEN`
-and never receives `GO_SECURITY_UPDATES_TOKEN`.
+The coordinator retrieves alerts and records the default-branch commit, then
+creates a unique `automation/go-security-validation-<run-id>-<attempt>` branch
+at that commit. It dispatches the separate
+[worker workflow](../.github/workflows/go-security-update-worker.yml) on that
+branch. Both workflow files must be merged into the default branch before use.
+The worker installs dependencies, scans, updates, and tests using only the
+read-only `GITHUB_TOKEN` (**Contents: read**, **Actions: read** for downloading
+the coordinator's alerts artifact). It never receives `GO_SECURITY_UPDATES_TOKEN`.
+Planner tests run on PR refs for pull requests and inside the worker for
+scheduled/manual updates, not in the default-branch coordinator.
 
-The update and publishing jobs use the default-branch commit recorded by the
-alert-retrieval job.
-After successful scans and tests, the update job uploads the four dependency
-files and the report as a short-lived artifact. The publishing job downloads it
+Cache scope follows the workflow run's ref, not the checkout ref. Dispatching a
+new run on the temporary branch keeps worker cache writes out of the default
+branch's scope; simply checking out a copy branch within the coordinator would
+not. Automatic `setup-go` caching remains disabled as an additional precaution.
+This isolation does not make arbitrary dependency code trustworthy.
+
+Credential-bearing coordinator jobs run on fresh GitHub-hosted runners and do
+not execute dependency code. The coordinator waits up to 50 minutes for exactly
+one worker run, verifying its branch, commit, event, workflow, repository, first
+attempt, and successful completion before publication. Duplicate runs,
+provenance mismatches, failures, and timeouts block publication. Review worker
+logs and its run summary for remediation failures.
+
+After successful scans and tests, the worker uploads the four dependency
+files and the report as a short-lived artifact. The publishing job checks out
+the same recorded commit and downloads only that verified worker run's artifact
 outside the checkout and validates the complete file allowlist, rejecting
 symlinks, special files, and missing or unexpected files before copying anything.
 It never executes code from that artifact. Keep branch protection and required
@@ -185,6 +204,12 @@ PR checks enabled: artifacts are treated as untrusted proposed dependency
 changes, not authorization to modify arbitrary repository files. Give the PAT
 an expiration and rotate it according to organization policy; a short-lived
 GitHub App token is preferable if the repository has suitable App infrastructure.
+The coordinator deletes its temporary branch after completion, including failed
+runs when cleanup can execute. A cancelled run or failed cleanup can leave a
+branch behind; remove only the branch identified in that run's preparation logs.
+To retry, start a new coordinator run or rerun all jobs rather than rerunning the
+worker alone. The read-only coordinator wait/publication jobs have **Actions:
+read** for run verification and cross-run artifact downloads.
 
 The default schedule is daily at 09:00 UTC. Change `on.schedule[].cron` in the
 [workflow](../.github/workflows/go-security-updates.yml) to configure the cadence:
