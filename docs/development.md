@@ -124,3 +124,48 @@ See:
 - [Controller RBAC generation instructions](../pkg/controller/README.md)
 
 Regenerate derived files when changing API types or kubebuilder RBAC annotations.
+
+## Go dependency security updates
+
+Native Dependabot detects known vulnerable Go dependencies and can open fix PRs
+for the root module and the fake device plugin module. The
+[Dependabot configuration](../.github/dependabot.yml) sets
+`open-pull-requests-limit: 0` for both Go entries to disable routine version-update
+PRs without disabling security-update PRs. The required daily schedule applies
+to version updates, not the timing of vulnerability alerts or security fixes.
+The existing GitHub Actions dependency-update configuration is unchanged.
+
+After merging the configuration into the default branch, a repository
+administrator must enable the dependency graph, Dependabot alerts, and
+Dependabot security updates under **Settings > Advanced Security** (subject to
+organization policy). The configuration file alone does not enable these
+settings. Confirm both Go modules appear under **Insights > Dependency graph**
+and check **Security > Dependabot** for alerts and update failures.
+
+No custom workflow, personal access token, or GitHub App credentials are needed.
+Dependabot opens ready-for-review PRs, not drafts; review their dependency diffs
+and CI results before merging. Existing PR-triggered workflows, including Trivy,
+can run on these PRs, subject to repository policy and Dependabot's restricted
+access to secrets.
+
+Detection depends on GitHub's advisory and dependency-graph coverage. Alerts
+without an available or resolvable fix may require manual remediation. Container
+OS packages and bundled GPU libraries remain covered separately by Trivy; this
+configuration does not automatically remediate those findings.
+
+### Go toolchain updates
+
+Dependabot security updates do not cover the Go standard library or toolchain,
+which is where most recent CVE fixes in this repository were needed. To track
+toolchain releases, the `docker` entry in the Dependabot configuration checks
+the Dockerfiles under `docker/` and `test/e2e/testdata/` daily and opens one
+grouped PR when newer base-image tags exist, including
+`mcr.microsoft.com/oss/go/microsoft/golang`. Images whose tags come from build
+arguments, such as the CUDA images, are not updated.
+
+Dependabot updates only the Dockerfiles. When its PR bumps the Go builder image,
+update the matching versions in the same PR before merging:
+
+- The `go` directive in `go.mod` and `test/e2e/testdata/fake-device-plugin/go.mod`
+- The `mcr.microsoft.com/oss/go/microsoft/golang` image tags in
+  [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)

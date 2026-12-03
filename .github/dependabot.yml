@@ -9,3 +9,22 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 0
+  - package-ecosystem: "gomod"
+    directory: "/test/e2e/testdata/fake-device-plugin"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 0
+  - package-ecosystem: "docker"
+    directories:
+      - "/docker"
+      - "/test/e2e/testdata"
+    groups:
+      docker-images:
+        patterns: ["*"]
+    schedule:
+      interval: "daily"
