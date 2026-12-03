@@ -128,8 +128,9 @@ Regenerate derived files when changing API types or kubebuilder RBAC annotations
 ## Automated Go security updates
 
 The [Go security updates workflow](../.github/workflows/go-security-updates.yml)
-scans Go dependencies, reads open Dependabot alerts, and maintains one draft PR on
-`automation/go-security-updates`. It updates the root module and the fake device
+scans Go dependencies, reads open Dependabot alerts, and creates a draft PR on a
+unique `automation/go-security-updates-<run-id>-<attempt>` branch for each run
+that produces dependency changes. It updates the root module and the fake device
 plugin module to the highest patched version required by the scan findings and alerts,
 without downgrading already-newer dependencies. It runs `go mod tidy` and both
 modules' unit tests before publishing. Verification accepts alerted dependencies
@@ -238,9 +239,13 @@ Use **Actions > Go security updates > Run workflow** for an on-demand
 check; updates always start from the repository's default branch. The workflow
 does not run updates on pull request events.
 
-No PR is created without a dependency diff. Subsequent runs refresh the same
-automation branch and keep its PR in draft; do not make manual changes on that
-branch. The workflow closes its existing PR if no update remains. Unfixed alerts,
+No PR is created without a dependency diff. Each run uses a new automation
+branch rather than refreshing an earlier PR; pending PRs can therefore overlap.
+The [branch cleanup workflow](../.github/workflows/go-security-branch-cleanup.yml)
+deletes matching same-repository automation branches after their PRs merge,
+using a job-scoped `GITHUB_TOKEN` with **Contents: write** and without checking
+out or executing PR code. PRs closed without merging retain their branches.
+Unfixed alerts,
 replaced modules, and unsupported manifests are reported
 for manual attention. Go standard-library/toolchain and container-image fixes
 are outside this workflow's scope. Review Go directive changes, transitive

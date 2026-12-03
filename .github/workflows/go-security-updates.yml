@@ -128,11 +128,11 @@ jobs:
           python3 .github/scripts/prepare_go_security_publication.py \
             --candidate "$RUNNER_TEMP/go-security-candidate" \
             --report "$RUNNER_TEMP/go-security-updates.md"
-      - name: Create or update draft PR
+      - name: Create draft PR on a unique branch
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8
         with:
           token: ${{ secrets.GO_SECURITY_UPDATES_TOKEN }}
-          branch: automation/go-security-updates
+          branch: automation/go-security-updates-${{ github.run_id }}-${{ github.run_attempt }}
           base: ${{ github.event.repository.default_branch }}
           draft: always-true
           title: "build(deps): fix Go dependency security alerts"
