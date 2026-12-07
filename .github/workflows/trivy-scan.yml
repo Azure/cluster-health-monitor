@@ -39,6 +39,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The GPU image builds third-party sources from submodules.
+          submodules: true
 
       - name: Set image variables
         id: vars

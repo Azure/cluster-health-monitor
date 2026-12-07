@@ -28,3 +28,11 @@ updates:
         patterns: ["*"]
     schedule:
       interval: "daily"
+  # The GPU image's third-party sources are submodules. Only azhpc-images follows its default branch; the others
+  # stay on upstream releases and are bumped by hand.
+  - package-ecosystem: "gitsubmodule"
+    directory: "/"
+    allow:
+      - dependency-name: "third_party/azhpc-images"
+    schedule:
+      interval: "weekly"
