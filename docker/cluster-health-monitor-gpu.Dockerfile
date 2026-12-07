@@ -90,7 +90,9 @@ FROM nvcr.io/nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS gpu-to
 # tools were built against. Leave APT_PROXY unset for normal builds. CI jobs with network isolation set it
 # to the isolation proxy so apt can reach the Ubuntu archive; it is not exported with the image.
 ARG APT_PROXY
+# Use the in-Azure Ubuntu mirror. 1ES network isolation blocks archive.ubuntu.com but allows this mirror.
 RUN set -eu; \
+    sed -i 's|http://archive.ubuntu.com/|http://azure.archive.ubuntu.com/|g' /etc/apt/sources.list; \
     if [ -n "${APT_PROXY:-}" ]; then \
         echo "Acquire::http::Proxy \"${APT_PROXY}\";" > /etc/apt/apt.conf.d/99proxy; \
     fi; \
