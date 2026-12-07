@@ -110,11 +110,15 @@ Build and push the standard multi-architecture image:
 REGISTRY=<registry> CLUSTER_HEALTH_MONITOR_IMAGE_VERSION=<tag> make push
 ```
 
-Build and push the amd64 GPU image:
+Build and push the amd64 GPU image. It builds third-party benchmarks from the git submodules under `third_party/`, so fetch them first:
 
 ```bash
+git submodule update --init
 REGISTRY=<registry> CLUSTER_HEALTH_MONITOR_IMAGE_VERSION=<tag> make push-gpu
 ```
+
+To update a third-party source, check out the new commit in its submodule and commit the updated pointer, for example
+`git -C third_party/nccl-tests checkout <commit> && git add third_party/nccl-tests`.
 
 ## Generated APIs and manifests
 
