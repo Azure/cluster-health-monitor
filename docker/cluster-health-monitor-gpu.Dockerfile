@@ -4,6 +4,61 @@
 ARG CUDA_VERSION=12.6.3
 ARG UBUNTU_VERSION=22.04
 
+# Third-party sources, pinned so the build stages below can verify them.
+ARG OPENMPI_VERSION=4.1.5
+# Digest published upstream at https://www.open-mpi.org/software/ompi/v4.1/.
+ARG OPENMPI_SHA256=a640986bc257389dd379886fdae6264c8cfa56bc98b71ce3ae3dfbd8ce61dbe3
+# v2.19.7
+ARG NCCL_TESTS_REF=1a65d7f0514b8da6a61ae235d1c5f38549478e29
+# v0.10.0
+ARG NVBANDWIDTH_REF=82fc4e8c6afa0babb8687793678f615b3b8d793e
+# The argparse release that nvbandwidth's CMakeLists.txt pins. It is supplied here so CMake does not download it.
+ARG ARGPARSE_VERSION=v3.2
+ARG ARGPARSE_REF=3eda91b2e1ce7d569f84ba295507c4cd8fd96910
+ARG AZHPC_IMAGES_REF=master
+
+# Each *-src stage provides one third-party source tree, downloaded by default. Builds without internet
+# access, such as the AKS release pipeline, replace a stage with a pre-fetched copy of the same source using
+# `--build-context <stage>=<directory>`.
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.26.11 AS openmpi-fetch
+ARG OPENMPI_VERSION
+RUN wget -q -P /src https://download.open-mpi.org/release/open-mpi/v4.1/openmpi-${OPENMPI_VERSION}.tar.bz2
+
+FROM scratch AS openmpi-src
+COPY --from=openmpi-fetch /src/ /
+
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.26.11 AS nccl-tests-fetch
+ARG NCCL_TESTS_REF
+RUN git clone -q https://github.com/NVIDIA/nccl-tests.git /src && git -C /src checkout -q ${NCCL_TESTS_REF}
+
+FROM scratch AS nccl-tests-src
+COPY --from=nccl-tests-fetch /src/ /
+
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.26.11 AS nvbandwidth-fetch
+ARG NVBANDWIDTH_REF
+RUN git clone -q https://github.com/NVIDIA/nvbandwidth.git /src && git -C /src checkout -q ${NVBANDWIDTH_REF}
+
+FROM scratch AS nvbandwidth-src
+COPY --from=nvbandwidth-fetch /src/ /
+
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.26.11 AS argparse-fetch
+ARG ARGPARSE_REF
+RUN git clone -q https://github.com/p-ranav/argparse.git /src && git -C /src checkout -q ${ARGPARSE_REF}
+
+FROM scratch AS argparse-src
+COPY --from=argparse-fetch /src/ /
+
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.26.11 AS azhpc-images-fetch
+ARG AZHPC_IMAGES_REF
+RUN set -eu; \
+    git init -q /src; \
+    git -C /src remote add origin https://github.com/Azure/azhpc-images.git; \
+    git -C /src fetch -q --depth=1 origin ${AZHPC_IMAGES_REF}; \
+    git -C /src checkout -q FETCH_HEAD
+
+FROM scratch AS azhpc-images-src
+COPY --from=azhpc-images-fetch /src/ /
+
 # Only nodechecker runs in this image, so the other components are not built.
 FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.26.11 AS builder
 
@@ -32,19 +87,24 @@ RUN CGO_ENABLED=0 GOEXPERIMENT=ms_nocgo_opensslcrypto GOOS=$TARGETOS GOARCH=$TAR
 FROM nvcr.io/nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS gpu-tools-builder
 
 # Do not install NCCL. It is already in the cuda image, and the shipped version must match what the
-# tools were built against.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        git ca-certificates build-essential cmake libboost-program-options-dev wget bzip2 \
-    && rm -rf /var/lib/apt/lists/*
+# tools were built against. Leave APT_PROXY unset for normal builds. CI jobs with network isolation set it
+# to the isolation proxy so apt can reach the Ubuntu archive; it is not exported with the image.
+ARG APT_PROXY
+RUN set -eu; \
+    if [ -n "${APT_PROXY:-}" ]; then \
+        echo "Acquire::http::Proxy \"${APT_PROXY}\";" > /etc/apt/apt.conf.d/99proxy; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        git ca-certificates build-essential cmake libboost-program-options-dev bzip2; \
+    rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/99proxy
 
 # Needed to build nccl-tests with MPI, so the all-reduce runs one rank per GPU as AzNHC does.
 # MPI bootstraps the test rather than transferring its data, so the RDMA transports are excluded.
-ARG OPENMPI_VERSION=4.1.5
-# Digest published upstream at https://www.open-mpi.org/software/ompi/v4.1/.
-ARG OPENMPI_SHA256=a640986bc257389dd379886fdae6264c8cfa56bc98b71ce3ae3dfbd8ce61dbe3
+ARG OPENMPI_VERSION
+ARG OPENMPI_SHA256
+COPY --from=openmpi-src /openmpi-${OPENMPI_VERSION}.tar.bz2 /tmp/openmpi.tar.bz2
 RUN set -eu; \
-    wget -q -O /tmp/openmpi.tar.bz2 \
-        https://download.open-mpi.org/release/open-mpi/v4.1/openmpi-${OPENMPI_VERSION}.tar.bz2; \
     echo "${OPENMPI_SHA256}  /tmp/openmpi.tar.bz2" | sha256sum -c -; \
     tar -xjf /tmp/openmpi.tar.bz2 -C /tmp; \
     cd /tmp/openmpi-${OPENMPI_VERSION}; \
@@ -64,33 +124,36 @@ RUN set -eu; \
 # including sm_100, which CUDA 12.6 cannot compile. Covers V100/T4/A100/A10/L40S/H100/H200.
 ARG CUDA_ARCHS="70;75;80;86;89;90"
 
-# v2.19.7
-ARG NCCL_TESTS_REF=1a65d7f0514b8da6a61ae235d1c5f38549478e29
+ARG NCCL_TESTS_REF
+COPY --from=nccl-tests-src / /nccl-tests
 RUN set -eu; \
-    git clone -q https://github.com/NVIDIA/nccl-tests.git /nccl-tests; \
-    git -C /nccl-tests checkout -q ${NCCL_TESTS_REF}; \
+    if [ "$(git -C /nccl-tests rev-parse HEAD)" != "${NCCL_TESTS_REF}" ]; then \
+        echo "nccl-tests source is not at ${NCCL_TESTS_REF}" >&2; exit 1; \
+    fi; \
     gencode=""; \
     for arch in $(echo "${CUDA_ARCHS}" | tr ';' ' '); do \
         gencode="$gencode -gencode=arch=compute_$arch,code=sm_$arch"; \
     done; \
     make -C /nccl-tests -j"$(nproc)" MPI=1 MPI_HOME=/opt/openmpi NVCC_GENCODE="$gencode"
 
-# v0.10.0
-ARG NVBANDWIDTH_REF=82fc4e8c6afa0babb8687793678f615b3b8d793e
-RUN git clone -q https://github.com/NVIDIA/nvbandwidth.git /nvbandwidth \
-    && git -C /nvbandwidth checkout -q ${NVBANDWIDTH_REF} \
-    && cmake -S /nvbandwidth -B /nvbandwidth/build -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
-    && cmake --build /nvbandwidth/build -j"$(nproc)"
-
-ARG AZHPC_IMAGES_REF=master
+ARG NVBANDWIDTH_REF
+ARG ARGPARSE_VERSION
+ARG ARGPARSE_REF
+COPY --from=nvbandwidth-src / /nvbandwidth
+COPY --from=argparse-src / /argparse
 RUN set -eu; \
-    git init -q /tmp/azhpc-images; \
-    git -C /tmp/azhpc-images remote add origin https://github.com/Azure/azhpc-images.git; \
-    git -C /tmp/azhpc-images fetch -q --depth=1 origin ${AZHPC_IMAGES_REF}; \
-    git -C /tmp/azhpc-images checkout -q FETCH_HEAD; \
-    mkdir -p /topofiles; \
-    cp /tmp/azhpc-images/topology/* /topofiles/; \
-    rm -rf /tmp/azhpc-images
+    if [ "$(git -C /nvbandwidth rev-parse HEAD)" != "${NVBANDWIDTH_REF}" ]; then \
+        echo "nvbandwidth source is not at ${NVBANDWIDTH_REF}" >&2; exit 1; \
+    fi; \
+    if [ "$(git -C /argparse rev-parse HEAD)" != "${ARGPARSE_REF}" ]; then \
+        echo "argparse source is not at ${ARGPARSE_REF}" >&2; exit 1; \
+    fi; \
+    if ! grep -q "argparse/archive/refs/tags/${ARGPARSE_VERSION}.tar.gz" /nvbandwidth/CMakeLists.txt; then \
+        echo "nvbandwidth no longer pins argparse ${ARGPARSE_VERSION}; update ARGPARSE_VERSION and ARGPARSE_REF" >&2; exit 1; \
+    fi; \
+    cmake -S /nvbandwidth -B /nvbandwidth/build -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+        -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DFETCHCONTENT_SOURCE_DIR_ARGPARSE=/argparse; \
+    cmake --build /nvbandwidth/build -j"$(nproc)"
 
 # Source the runtime libraries from the same CUDA release the tools were compiled against, so
 # their versions cannot drift from each other.
@@ -121,7 +184,7 @@ COPY --from=gpu-tools-builder /opt/openmpi/lib/ /opt/openmpi/lib/
 COPY --from=gpu-tools-builder /opt/openmpi/share/openmpi/ /opt/openmpi/share/openmpi/
 
 # Topology files for every SKU; the checker passes the one matching the node to NCCL.
-COPY --from=gpu-tools-builder /topofiles/ /usr/local/share/topofiles/
+COPY --from=azhpc-images-src /topology/ /usr/local/share/topofiles/
 
 COPY --from=builder /workspace/nodechecker /nodechecker
 
