@@ -12,7 +12,7 @@ ARG OPENMPI_SHA256=a640986bc257389dd379886fdae6264c8cfa56bc98b71ce3ae3dfbd8ce61d
 
 # Downloads the OpenMPI tarball by default. Builds without internet access, such as the AKS release pipeline,
 # replace this stage with a pre-fetched copy using `--build-context openmpi-src=<directory>`.
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.26.11 AS openmpi-fetch
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.26.12-1 AS openmpi-fetch
 ARG OPENMPI_VERSION
 RUN wget -q -P /src https://download.open-mpi.org/release/open-mpi/v4.1/openmpi-${OPENMPI_VERSION}.tar.bz2
 
@@ -20,7 +20,7 @@ FROM scratch AS openmpi-src
 COPY --from=openmpi-fetch /src/ /
 
 # Only nodechecker runs in this image, so the other components are not built.
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.26.11 AS builder
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.26.12-1 AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
