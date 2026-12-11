@@ -30,3 +30,11 @@ A spec describes behavior, not implementation. Leave out internal details that c
 | [cluster-health-monitor.md](components/cluster-health-monitor.md) | Overlay monitor that runs control-plane checkers and exposes Prometheus metrics. |
 | [checknodehealth-controller.md](components/checknodehealth-controller.md) | Controller that runs on-demand node health checks through `CheckNodeHealth` resources. |
 | [node-controller.md](components/node-controller.md) | Controller that creates `CheckNodeHealth` resources for new and rebooted nodes and cleans up stale `NodeHealthy` conditions. |
+
+## Draft proposals
+
+These documents describe proposed behavior, not implemented component contracts.
+
+| Proposal | Scope |
+|----------|-------|
+| [Remote Probe remediation](proposals/remote-probe-remediation.md) | Per-probe execution identity, dynamically maintained per-pod deletion permissions, and lifecycle cleanup. |
