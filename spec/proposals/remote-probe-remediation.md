@@ -82,6 +82,69 @@ labels can affect that membership. These mutation rights must be consistent
 with the intended trust boundary. Per-pod RBAC does not establish trusted
 membership by itself.
 
+### Proposed deployment topology
+
+The diagram proposes hosting the shared controllers in the AKS-managed control
+plane (CCP), while probe pods and per-probe executors run in the customer's
+cluster. Controller hosting is a deployment decision to confirm before
+implementation; the namespace and identity boundaries below apply regardless.
+
+```mermaid
+flowchart TB
+    admin["Cluster administrator"]
+
+    subgraph ccp["AKS-managed control plane (proposed CCP placement)"]
+        controller["Shared Remote Probe controller"]
+        provisioner["Privileged AKS provisioning controller"]
+    end
+
+    subgraph cluster["Customer Kubernetes cluster"]
+        api["Kubernetes API: cluster-scoped RemoteProbe<br/>probe rounds, action requests, and results"]
+
+        subgraph execution["AKS-controlled execution namespace"]
+            executor["Dedicated executor Deployment per RemoteProbe"]
+            identity["Dedicated ServiceAccount per RemoteProbe"]
+            probes["Short-lived probe pods<br/>on distinct system nodes"]
+        end
+
+        subgraph target["Target namespace: shop (or kube-system for CoreDNS)"]
+            service["Customer Service and EndpointSlices"]
+            pods["Target workload pods"]
+            grants["Per-probe Role and RoleBinding<br/>exact pod names; get/delete only"]
+        end
+
+        monitor["Overlay CHM metrics component<br/>customer-cluster Deployment"]
+    end
+
+    admin -->|"Create / update / delete RemoteProbe"| api
+    controller -->|"Watch configuration; publish actions and health"| api
+    controller -->|"Schedule probe rounds"| probes
+    probes -->|"Cross-node requests to endpoint IPs"| pods
+    probes -->|"Report results"| api
+    provisioner -->|"Watch approved configuration and membership"| api
+    provisioner -->|"Provision / clean up"| executor
+    provisioner -->|"Provision / clean up"| identity
+    provisioner -->|"Maintain / revoke exact-name grants"| grants
+    executor -->|"Runs as"| identity
+    grants -.->|"Authorizes identity in target namespace"| identity
+    executor -->|"Validate requests; delete exact Pod UID via API"| api
+    api -->|"Authorized deletion"| pods
+    service -.->|"Endpoint discovery"| pods
+    monitor -->|"Read results; expose customer-scrapable metrics"| api
+```
+
+Arrows to pods show logical traffic or effects, not a bypass of API authorization.
+The executor deletes pods through the Kubernetes API using its own ServiceAccount;
+it never receives the provisioning controller's credentials. The RoleBinding is
+in the target namespace and references the ServiceAccount in the protected
+execution namespace.
+
+Namespace boxes are access boundaries, not node-placement guarantees. Probe
+placement must exclude the target's node for each measurement; executors need
+not run on the target node. The overlay metrics component is shared, as are the
+controllers. Only the executor, execution identity, and deletion grants are
+dedicated to each action-enabled RemoteProbe.
+
 ## 4. Dedicated identity and dynamic per-pod RBAC
 
 Each action-enabled RemoteProbe has one dedicated ServiceAccount and executor,
