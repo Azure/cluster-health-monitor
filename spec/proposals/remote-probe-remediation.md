@@ -40,7 +40,78 @@ spec:
   failureWindow: 5m
   actions:
   - DeletePod
+status:
+  observedGeneration: 1
+  lastProbeTime: "2026-12-18T16:00:00Z"
+  endpoints:
+  - pod:
+      namespace: shop
+      name: orders-api-7d8f6c-x2k4p
+      uid: "11111111-1111-4111-8111-111111111111"
+    node: worker-3
+    state: Healthy
+  conditions:
+  - type: Healthy
+    status: "True"
+    reason: AllEndpointsHealthy
+    observedGeneration: 1
+    lastTransitionTime: "2026-12-18T16:00:02Z"
 ```
+
+The administrator submits `spec`; the controller writes `status`. The following
+controller-created probe-round CR illustrates where the underlying check results
+are stored. `RemoteProbeRound` and its fields are proposed names, not an installed
+API. This example has one target; it illustrates reporting, not eligibility for
+remediation, which requires a healthy peer.
+
+```yaml
+apiVersion: clusterhealthmonitor.azure.com/v1alpha1
+kind: RemoteProbeRound
+metadata:
+  name: orders-api-probe-round-001
+spec:
+  probeRef:
+    name: orders-api-probe
+    uid: "22222222-2222-4222-8222-222222222222"
+    generation: 1
+  deadline: "2026-12-18T16:00:30Z"
+  sourceNodes:
+  - system-1
+  - system-2
+  targets:
+  - pod:
+      namespace: shop
+      name: orders-api-7d8f6c-x2k4p
+      uid: "11111111-1111-4111-8111-111111111111"
+    ip: "10.0.3.15"
+    node: worker-3
+status:
+  sources:
+  - node: system-1
+    results:
+    - targetPodUID: "11111111-1111-4111-8111-111111111111"
+      observedAt: "2026-12-18T16:00:01Z"
+      state: Healthy
+      latencyMillis: 12
+  - node: system-2
+    results:
+    - targetPodUID: "11111111-1111-4111-8111-111111111111"
+      observedAt: "2026-12-18T16:00:02Z"
+      state: Healthy
+      latencyMillis: 15
+```
+
+Probe pods write their own source's results to the round CR's `status`, preserving
+other sources' reports. The controller watches these status updates, aggregates
+evidence across sources and rounds, and writes summarized endpoint health to
+`RemoteProbe.status`. A source that does not report before the round deadline is
+`Unknown`, not a confirmed target failure.
+
+The controller requests remediation only when the accumulated results satisfy
+the failure window and safety gates in section 5. Retain supporting round results
+and persistent failure-window evidence until the associated action is resolved.
+Metrics and Events expose this state for observation; they are not the input
+used to authorize an action.
 
 The probe continuously discovers the Service's pod endpoints, including
 replacements and newly scaled replicas. It does not depend on pod-name prefixes.
