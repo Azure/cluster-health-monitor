@@ -47,15 +47,45 @@ spec:
   - DeletePod
 ```
 
-### Controller-reported RemoteProbe status
+### Results and decisions in RemoteProbe status
 
-The controller writes the following status to that RemoteProbe; customers do not
-include it in their submitted configuration.
+`RemoteProbe` is the only custom resource in this design. The controller records
+the active round in its status, probe pods report per-source results there, and
+the controller maintains summarized health and action decisions there. Customers
+do not submit status or select source nodes.
+
+The following is one status example, not a separate resource. It has one target
+to illustrate reporting, not eligibility for remediation, which requires a
+healthy peer.
 
 ```yaml
 status:
   observedGeneration: 1
   lastProbeTime: "2026-12-18T16:00:00Z"
+  activeRound:
+    id: round-001
+    generation: 1
+    deadline: "2026-12-18T16:00:30Z"
+    targets:
+    - pod:
+        namespace: shop
+        name: orders-api-7d8f6c-x2k4p
+        uid: "11111111-1111-4111-8111-111111111111"
+      ip: "10.0.3.15"
+      node: worker-3
+    sources:
+    - node: system-1
+      results:
+      - targetPodUID: "11111111-1111-4111-8111-111111111111"
+        observedAt: "2026-12-18T16:00:01Z"
+        state: Healthy
+        latencyMillis: 12
+    - node: system-2
+      results:
+      - targetPodUID: "11111111-1111-4111-8111-111111111111"
+        observedAt: "2026-12-18T16:00:02Z"
+        state: Healthy
+        latencyMillis: 15
   endpoints:
   - pod:
       namespace: shop
@@ -71,65 +101,26 @@ status:
     lastTransitionTime: "2026-12-18T16:00:02Z"
 ```
 
-### Internal probe-round resource (not customer input)
-
-The controller creates the following probe-round CR and owns its `spec`, including
-target discovery and planned source-node placement in `spec.sourceNodes`. Customers
-do not create or configure this resource. Probe pods report their actual source
-nodes and results in `status.sources`.
-
-`RemoteProbeRound` and its fields are proposed names, not an installed API. This
-example has one target; it illustrates reporting, not eligibility for remediation,
-which requires a healthy peer.
-
-```yaml
-apiVersion: clusterhealthmonitor.azure.com/v1alpha1
-kind: RemoteProbeRound
-metadata:
-  name: orders-api-probe-round-001
-spec:
-  probeRef:
-    name: orders-api-probe
-    uid: "22222222-2222-4222-8222-222222222222"
-    generation: 1
-  deadline: "2026-12-18T16:00:30Z"
-  sourceNodes:
-  - system-1
-  - system-2
-  targets:
-  - pod:
-      namespace: shop
-      name: orders-api-7d8f6c-x2k4p
-      uid: "11111111-1111-4111-8111-111111111111"
-    ip: "10.0.3.15"
-    node: worker-3
-status:
-  sources:
-  - node: system-1
-    results:
-    - targetPodUID: "11111111-1111-4111-8111-111111111111"
-      observedAt: "2026-12-18T16:00:01Z"
-      state: Healthy
-      latencyMillis: 12
-  - node: system-2
-    results:
-    - targetPodUID: "11111111-1111-4111-8111-111111111111"
-      observedAt: "2026-12-18T16:00:02Z"
-      state: Healthy
-      latencyMillis: 15
-```
-
-Probe pods write their own source's results to the round CR's `status`, preserving
-other sources' reports. The controller verifies actual source nodes against probe
+Probe pods report their source's results in `status.activeRound.sources`,
+preserving other sources' reports and controller-owned fields. The controller
+verifies actual source nodes against probe
 pod placement rather than relying solely on a source's self-reported node name.
-The controller watches these status updates, aggregates
-evidence across sources and rounds, and writes summarized endpoint health to
-`RemoteProbe.status`. A source that does not report before the round deadline is
-`Unknown`, not a confirmed target failure.
+It watches RemoteProbe status updates, aggregates evidence across sources and
+rounds, and updates `status.endpoints`. A source that does not report before the
+round deadline is `Unknown`, not a confirmed target failure.
+
+Run at most one active round per probe. Reports identify the RemoteProbe UID,
+generation, and round ID; reject reports from obsolete rounds or configurations.
+Status updates use conflict-safe writes so concurrent reports do not overwrite
+each other or controller decisions. Scope reporting access to the owning
+RemoteProbe; because RBAC cannot restrict individual status fields, enforce
+reporter field ownership separately before enabling actions.
 
 The controller requests remediation only when the accumulated results satisfy
-the failure window and safety gates in section 5. Retain supporting round results
-and persistent failure-window evidence until the associated action is resolved.
+the failure window and safety gates in section 5. Keep bounded per-endpoint
+failure-window summaries and action state in the same RemoteProbe status, rather
+than retaining an unbounded round history. Before replacing the active round,
+preserve the evidence needed by any pending action in its status entry.
 Metrics and Events expose this state for observation; they are not the input
 used to authorize an action.
 
@@ -152,7 +143,7 @@ There are three distinct roles:
 
 | Component | Responsibility |
 |-----------|----------------|
-| Remote Probe controller and probe pods | Measure health and produce evidence-backed remediation requests. Probe pods have no workload-deletion permission. |
+| Remote Probe controller and probe pods | Measure health and report results in RemoteProbe status; the controller records evidence-backed action decisions there. Probe pods have no workload-deletion permission. |
 | AKS provisioning controller | Validate the approved scope and reconcile the per-probe identity, RBAC, executor, and cleanup. |
 | Per-probe CHM executor | Independently validate a remediation request and delete its exact authorized pod instance. |
 
@@ -190,7 +181,7 @@ flowchart TB
     end
 
     subgraph cluster["Customer Kubernetes cluster"]
-        api["Kubernetes API: cluster-scoped RemoteProbe<br/>probe rounds, action requests, and results"]
+        api["Kubernetes API: cluster-scoped RemoteProbe<br/>status: active round, results, and action state"]
 
         subgraph execution["AKS-controlled execution namespace"]
             executor["Dedicated executor Deployment per RemoteProbe"]
@@ -218,7 +209,7 @@ flowchart TB
     provisioner -->|"Maintain / revoke exact-name grants"| grants
     executor -->|"Runs as"| identity
     grants -.->|"Authorizes identity in target namespace"| identity
-    executor -->|"Validate requests; delete exact Pod UID via API"| api
+    executor -->|"Watch action state; validate and delete exact Pod UID via API"| api
     api -->|"Authorized deletion"| pods
     service -.->|"Endpoint discovery"| pods
     monitor -->|"Read results; expose customer-scrapable metrics"| api
@@ -273,7 +264,7 @@ write an empty `resourceNames` list: that would remove the name restriction.**
 
 Discovery remains a controller responsibility; the executor does not need
 namespace-wide pod listing or RBAC mutation privileges. Any permission to read
-requests or report outcomes is separately scoped and must not allow the
+RemoteProbe state or report outcomes is separately scoped and must not allow the
 executor to manufacture authorizations.
 
 Monitoring continues during grant reconciliation, but deletion is gated until
@@ -288,10 +279,12 @@ with namespace-wide deletion access.
 
 ## 5. Action execution
 
-The probe controller submits a request identifying the RemoteProbe UID and
-generation, action ID, target namespace/name/UID, and the supporting probe round.
-Only the designated controller can submit requests; arbitrary customers or
-probe pods cannot invoke the executor as a deletion proxy.
+The probe controller records a pending action in `RemoteProbe.status`, identifying
+the probe UID and generation, action ID, target namespace/name/UID, supporting
+round ID, and retained decision evidence. The executor watches that same CR and
+reports the action outcome in status. No separate action or round CR is created.
+Only the designated controller may author pending decisions; probe reporters
+cannot modify them or invoke the executor as a deletion proxy.
 
 Before deletion, the executor verifies:
 
@@ -313,7 +306,7 @@ Deletion uses a UID precondition. A delayed decision about UID A must not delete
 a same-name replacement with UID B. The replacement continues to be monitored
 and needs its own failure evidence.
 
-Persist action IDs and outcomes so a restart after deletion but before status
+Persist action IDs and outcomes in RemoteProbe status so a restart after deletion but before status
 reporting cannot cause another destructive action. A missing original UID is
 reported as already gone, not proof that CHM successfully repaired the Service.
 Recovery requires observing replacement availability and Service health.
@@ -337,7 +330,7 @@ than silently transferring an existing approval.
 | Endpoint membership changes | Add new target names and remove departed names; revalidate before every action. |
 | Executor crashes | Restart it and resume from persistent action state without replaying deletion against replacements. |
 | Remove `DeletePod` | Stop accepting actions, revoke deletion grants, remove executor and unused identity; continue report-only probing. |
-| Delete RemoteProbe | Stop probing/actions, revoke grants, remove executor/identity and temporary requests/rounds, then release the finalizer. |
+| Delete RemoteProbe | Stop probing/actions, revoke grants, remove executor/identity and temporary probe pods, then release the finalizer. Round and action state disappear with the CR. |
 
 Use owner references to the cluster-scoped RemoteProbe where Kubernetes
 ownership rules permit, as a garbage-collection backstop. Use a finalizer for
@@ -408,7 +401,8 @@ RemoteProbe deletions; a remediation action budget must be implemented explicitl
 
 ## 10. Decisions remaining before implementation
 
-- Exact CR/request schemas and executor request-transport authorization.
+- Exact RemoteProbe status schema, status size limits, and enforcement of
+  reporter/controller/executor field ownership.
 - Failure/cooldown thresholds, source selection, and minimum serving capacity.
 - How shared Service action budgets survive failover and coordinate executors.
 - AKS feature-enablement consent and privileged provisioning integration.
