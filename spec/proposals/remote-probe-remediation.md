@@ -23,6 +23,11 @@ capabilities and are not authorized by `DeletePod`.
 The following is a proposed shape, not an installed API. It uses the repository's
 existing API group; final Remote Probe schema remains subject to review.
 
+### Customer-submitted RemoteProbe
+
+The administrator submits this configuration. Source-node selection is automatic:
+there is no source-node field in the customer-facing `RemoteProbe.spec`.
+
 ```yaml
 apiVersion: clusterhealthmonitor.azure.com/v1alpha1
 kind: RemoteProbe
@@ -40,6 +45,14 @@ spec:
   failureWindow: 5m
   actions:
   - DeletePod
+```
+
+### Controller-reported RemoteProbe status
+
+The controller writes the following status to that RemoteProbe; customers do not
+include it in their submitted configuration.
+
+```yaml
 status:
   observedGeneration: 1
   lastProbeTime: "2026-12-18T16:00:00Z"
@@ -58,11 +71,16 @@ status:
     lastTransitionTime: "2026-12-18T16:00:02Z"
 ```
 
-The administrator submits `spec`; the controller writes `status`. The following
-controller-created probe-round CR illustrates where the underlying check results
-are stored. `RemoteProbeRound` and its fields are proposed names, not an installed
-API. This example has one target; it illustrates reporting, not eligibility for
-remediation, which requires a healthy peer.
+### Internal probe-round resource (not customer input)
+
+The controller creates the following probe-round CR and owns its `spec`, including
+target discovery and planned source-node placement in `spec.sourceNodes`. Customers
+do not create or configure this resource. Probe pods report their actual source
+nodes and results in `status.sources`.
+
+`RemoteProbeRound` and its fields are proposed names, not an installed API. This
+example has one target; it illustrates reporting, not eligibility for remediation,
+which requires a healthy peer.
 
 ```yaml
 apiVersion: clusterhealthmonitor.azure.com/v1alpha1
@@ -102,7 +120,9 @@ status:
 ```
 
 Probe pods write their own source's results to the round CR's `status`, preserving
-other sources' reports. The controller watches these status updates, aggregates
+other sources' reports. The controller verifies actual source nodes against probe
+pod placement rather than relying solely on a source's self-reported node name.
+The controller watches these status updates, aggregates
 evidence across sources and rounds, and writes summarized endpoint health to
 `RemoteProbe.status`. A source that does not report before the round deadline is
 `Unknown`, not a confirmed target failure.
