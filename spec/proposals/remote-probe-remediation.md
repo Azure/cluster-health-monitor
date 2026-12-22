@@ -3,30 +3,31 @@
 **Status:** Draft; design only. This proposal does not add a CRD, controller, RBAC
 manifest, or working remediation feature.
 
-## 1. Goal
+Remote Probe monitors Service endpoints from other nodes and can remediate
+confirmed failures. `RemoteProbe` holds continuous-check configuration and current
+health. Internal `PodProbe` resources carry check assignments and raw results.
+A separate, one-shot `PodRemediation` records each admitted action and its
+execution outcome. Both internal resources follow the
+[CheckNodeHealth pattern](../components/checknodehealth-controller.md).
+There is no additional round CR; PodProbe resources share a round ID.
 
-Let an administrator configure monitoring and opt into pod remediation with one
-`RemoteProbe` resource. An authorized AKS provisioning controller manages the
-execution identity and permissions; customers do not maintain separate
-RoleBindings or lists of generated pod names.
+## 1. Enable/Disable: RemoteProbe lifecycle
 
-CHM owns Remote Probe pod remediation for both CoreDNS and customer workloads.
-AKS operator need not execute individual pod deletions. Before enabling CHM for
-CoreDNS, disable overlapping remediation so that only one workflow owns the
-action. This does not transfer CoreDNS deployment/configuration ownership.
+### Customer configuration
 
-Node quarantine, node repair, and workload-specific actions are separate
-capabilities and are not authorized by `DeletePod`.
+An administrator creates a cluster-scoped RemoteProbe to enable monitoring.
+Adding `DeletePod` opts into remediation of current and future verified pod
+endpoints of the configured Service. Omitting actions enables report-only checks.
+Customers do not select source nodes or submit status.
 
-## 2. User-facing configuration
+Allow **one RemoteProbe per Service**, identified by namespace/name, including
+report-only probes. A probe contains multiple uniquely named checks for different
+signals or ports. Reject duplicate Service registrations with a visible
+`DuplicateService` reason; concurrent creates must not activate two owners.
+The uniqueness-enforcement mechanism must be defined before implementation.
 
 The following is a proposed shape, not an installed API. It uses the repository's
-existing API group; final Remote Probe schema remains subject to review.
-
-### Customer-submitted RemoteProbe
-
-The administrator submits this configuration. Source-node selection is automatic:
-there is no source-node field in the customer-facing `RemoteProbe.spec`.
+existing API group; final field names remain subject to review.
 
 ```yaml
 apiVersion: clusterhealthmonitor.azure.com/v1alpha1
@@ -37,206 +38,47 @@ spec:
   service:
     name: orders-api
     namespace: shop
-  probe:
+  checks:
+  - name: readiness
     httpGet:
       port: 8080
       path: /healthz
+  - name: metrics
+    httpGet:
+      port: 9090
+      path: /metrics
   timeout: 2s
   failureWindow: 5m
   actions:
   - DeletePod
 ```
 
-### Results and decisions in RemoteProbe status
+### Provisioned identities and scoped grants
 
-`RemoteProbe` is the only custom resource in this design. The controller records
-the active round in its status, probe pods report per-source results there, and
-the controller maintains summarized health and action decisions there. Customers
-do not submit status or select source nodes.
+`DeletePod` expresses administrator consent, not a Kubernetes permission grant.
+The Remote Probe controller reconciles one dedicated ServiceAccount, executor
+Deployment, Role, and RoleBinding per action-enabled RemoteProbe. Executor
+provisioning is a responsibility of this controller, not a separate AKS
+provisioning controller or a per-probe deployment by AKS operator.
+Report-only probes need no deletion identity or executor.
+They still use short-lived check executors and PodProbe resources for monitoring.
 
-The following is one status example, not a separate resource. It has one target
-to illustrate reporting, not eligibility for remediation, which requires a
-healthy peer.
+RemoteProbe creation and mutation are initially restricted to trusted cluster
+administrators. Kubernetes does not automatically check pod-deletion authority
+when authorizing a RemoteProbe write. Delegated authors require additional
+admission authorization before support is enabled.
 
-```yaml
-status:
-  observedGeneration: 1
-  lastProbeTime: "2026-12-18T16:00:00Z"
-  activeRound:
-    id: round-001
-    generation: 1
-    deadline: "2026-12-18T16:00:30Z"
-    targets:
-    - pod:
-        namespace: shop
-        name: orders-api-7d8f6c-x2k4p
-        uid: "11111111-1111-4111-8111-111111111111"
-      ip: "10.0.3.15"
-      node: worker-3
-    sources:
-    - node: system-1
-      results:
-      - targetPodUID: "11111111-1111-4111-8111-111111111111"
-        observedAt: "2026-12-18T16:00:01Z"
-        state: Healthy
-        latencyMillis: 12
-    - node: system-2
-      results:
-      - targetPodUID: "11111111-1111-4111-8111-111111111111"
-        observedAt: "2026-12-18T16:00:02Z"
-        state: Healthy
-        latencyMillis: 15
-  endpoints:
-  - pod:
-      namespace: shop
-      name: orders-api-7d8f6c-x2k4p
-      uid: "11111111-1111-4111-8111-111111111111"
-    node: worker-3
-    state: Healthy
-  conditions:
-  - type: Healthy
-    status: "True"
-    reason: AllEndpointsHealthy
-    observedGeneration: 1
-    lastTransitionTime: "2026-12-18T16:00:02Z"
-```
+The Remote Probe controller receives explicit resource-management and RBAC
+delegation privileges through an authorized AKS installation/feature-enablement
+path. Creating Roles and bindings is not enough by itself: its grants must also
+satisfy Kubernetes RBAC escalation and binding authorization checks. It cannot
+grant itself access.
+Place executor identities and Deployments in an AKS-controlled namespace where
+workload users cannot create pods using those identities or modify executors.
 
-Probe pods report their source's results in `status.activeRound.sources`,
-preserving other sources' reports and controller-owned fields. The controller
-verifies actual source nodes against probe
-pod placement rather than relying solely on a source's self-reported node name.
-It watches RemoteProbe status updates, aggregates evidence across sources and
-rounds, and updates `status.endpoints`. A source that does not report before the
-round deadline is `Unknown`, not a confirmed target failure.
-
-Run at most one active round per probe. Reports identify the RemoteProbe UID,
-generation, and round ID; reject reports from obsolete rounds or configurations.
-Status updates use conflict-safe writes so concurrent reports do not overwrite
-each other or controller decisions. Scope reporting access to the owning
-RemoteProbe; because RBAC cannot restrict individual status fields, enforce
-reporter field ownership separately before enabling actions.
-
-The controller requests remediation only when the accumulated results satisfy
-the failure window and safety gates in section 5. Keep bounded per-endpoint
-failure-window summaries and action state in the same RemoteProbe status, rather
-than retaining an unbounded round history. Before replacing the active round,
-preserve the evidence needed by any pending action in its status entry.
-Metrics and Events expose this state for observation; they are not the input
-used to authorize an action.
-
-The probe continuously discovers the Service's pod endpoints, including
-replacements and newly scaled replicas. It does not depend on pod-name prefixes.
-Service selection is the initial interface; a direct pod-label selector can be
-considered separately.
-
-`DeletePod` expresses both the requested action and the administrator's consent
-to remediate current and future verified pod endpoints of this Service. It does
-not itself grant Kubernetes permission. Omitting actions is report-only and
-requires no deletion identity or executor.
-
-Deleting the RemoteProbe is the single opt-out operation. Removing `DeletePod`
-also revokes remediation access while leaving monitoring enabled.
-
-## 3. Authorization and ownership
-
-There are three distinct roles:
-
-| Component | Responsibility |
-|-----------|----------------|
-| Remote Probe controller and probe pods | Measure health and report results in RemoteProbe status; the controller records evidence-backed action decisions there. Probe pods have no workload-deletion permission. |
-| AKS provisioning controller | Validate the approved scope and reconcile the per-probe identity, RBAC, executor, and cleanup. |
-| Per-probe CHM executor | Independently validate a remediation request and delete its exact authorized pod instance. |
-
-The provisioning controller is a privileged component installed through an
-explicitly authorized AKS feature-enablement path. Its ability to create
-ServiceAccounts, RBAC, and executor Deployments must be granted at installation;
-it cannot grant itself those privileges.
-
-For the initial model, RemoteProbe creation and mutation are restricted to
-trusted cluster administrators, including enabling actions and changing
-targets. Kubernetes does not automatically check pod-deletion authority when
-authorizing a RemoteProbe write. Delegated authors therefore require an
-additional admission authorization design before support is enabled.
-
-Approval authorizes future endpoint membership, not just today's pod names.
-Users able to change Service selectors, endpoint membership, or matching pod
-labels can affect that membership. These mutation rights must be consistent
-with the intended trust boundary. Per-pod RBAC does not establish trusted
-membership by itself.
-
-### Proposed deployment topology
-
-The diagram proposes hosting the shared controllers in the AKS-managed control
-plane (CCP), while probe pods and per-probe executors run in the customer's
-cluster. Controller hosting is a deployment decision to confirm before
-implementation; the namespace and identity boundaries below apply regardless.
-
-```mermaid
-flowchart TB
-    admin["Cluster administrator"]
-
-    subgraph ccp["AKS-managed control plane (proposed CCP placement)"]
-        controller["Shared Remote Probe controller"]
-        provisioner["Privileged AKS provisioning controller"]
-    end
-
-    subgraph cluster["Customer Kubernetes cluster"]
-        api["Kubernetes API: cluster-scoped RemoteProbe<br/>status: active round, results, and action state"]
-
-        subgraph execution["AKS-controlled execution namespace"]
-            executor["Dedicated executor Deployment per RemoteProbe"]
-            identity["Dedicated ServiceAccount per RemoteProbe"]
-            probes["Short-lived probe pods<br/>on distinct system nodes"]
-        end
-
-        subgraph target["Target namespace: shop (or kube-system for CoreDNS)"]
-            service["Customer Service and EndpointSlices"]
-            pods["Target workload pods"]
-            grants["Per-probe Role and RoleBinding<br/>exact pod names; get/delete only"]
-        end
-
-        monitor["Overlay CHM metrics component<br/>customer-cluster Deployment"]
-    end
-
-    admin -->|"Create / update / delete RemoteProbe"| api
-    controller -->|"Watch configuration; publish actions and health"| api
-    controller -->|"Schedule probe rounds"| probes
-    probes -->|"Cross-node requests to endpoint IPs"| pods
-    probes -->|"Report results"| api
-    provisioner -->|"Watch approved configuration and membership"| api
-    provisioner -->|"Provision / clean up"| executor
-    provisioner -->|"Provision / clean up"| identity
-    provisioner -->|"Maintain / revoke exact-name grants"| grants
-    executor -->|"Runs as"| identity
-    grants -.->|"Authorizes identity in target namespace"| identity
-    executor -->|"Watch action state; validate and delete exact Pod UID via API"| api
-    api -->|"Authorized deletion"| pods
-    service -.->|"Endpoint discovery"| pods
-    monitor -->|"Read results; expose customer-scrapable metrics"| api
-```
-
-Arrows to pods show logical traffic or effects, not a bypass of API authorization.
-The executor deletes pods through the Kubernetes API using its own ServiceAccount;
-it never receives the provisioning controller's credentials. The RoleBinding is
-in the target namespace and references the ServiceAccount in the protected
-execution namespace.
-
-Namespace boxes are access boundaries, not node-placement guarantees. Probe
-placement must exclude the target's node for each measurement; executors need
-not run on the target node. The overlay metrics component is shared, as are the
-controllers. Only the executor, execution identity, and deletion grants are
-dedicated to each action-enabled RemoteProbe.
-
-## 4. Dedicated identity and dynamic per-pod RBAC
-
-Each action-enabled RemoteProbe has one dedicated ServiceAccount and executor,
-not one executor per pod or probe round. Initially place these in an
-AKS-controlled execution namespace where workload users cannot create pods
-using those ServiceAccounts or modify the executors.
-
-Create a dedicated Role and RoleBinding in the target namespace. Bind the Role
-to the probe's execution ServiceAccount. The deletion rule lists exact current
-target names:
+Create the Role and RoleBinding in the target namespace, referencing the
+executor's ServiceAccount in the protected execution namespace. Grant deletion
+only for exact discovered pod names:
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -253,157 +95,635 @@ rules:
   verbs: ["get", "delete"]
 ```
 
-Kubernetes RBAC does not support a Service selector or name prefix such as
-`orders-*` in `resourceNames`. The provisioning controller watches membership,
-adds new exact names, and removes obsolete names. It verifies Pod references
-against live pods and the Service selection rather than trusting names alone.
-Non-Pod endpoints are never deletion targets.
+RBAC does not support Service selectors or prefixes such as `orders-*`.
+The Remote Probe controller adds/removes exact names as membership changes.
+**With zero eligible pods, remove the rule or binding; an empty `resourceNames`
+list would remove the name restriction.** Never fall back to unrestricted access.
 
-**When there are no eligible pods, remove the pod-access rule or binding. Never
-write an empty `resourceNames` list: that would remove the name restriction.**
+Same-name replacements remain authorized, but execution uses UID preconditions
+to protect new instances from old decisions. Permission failures are visible and
+block deletion, not monitoring. Probe pods have no workload-deletion permission;
+executors have no RBAC mutation privileges.
 
-Discovery remains a controller responsibility; the executor does not need
-namespace-wide pod listing or RBAC mutation privileges. Any permission to read
-RemoteProbe state or report outcomes is separately scoped and must not allow the
-executor to manufacture authorizations.
+PodProbe resources live in the protected execution namespace. Only the Remote
+Probe controller creates their immutable assignments. Each short-lived check
+executor receives its assignment name and source-node placement, watches that
+PodProbe, and writes only its status through the Kubernetes API. Grant exact-name
+read/status-update access using a namespaced Role/RoleBinding and a suitably
+isolated reporting identity. It cannot change assignments, write RemoteProbe
+status, create PodRemediation requests, or delete workload pods.
 
-Monitoring continues during grant reconciliation, but deletion is gated until
-the current authorization is ready. Permission failures are reported explicitly,
-not treated as successful remediation. Every action still revalidates the
-target, since RBAC updates and endpoint discovery are not atomic.
+Only the Remote Probe controller creates admitted PodRemediation resources.
+Executors can read assigned requests and update their status, not create requests
+or change their immutable specs. Provision exact-name access to each assigned
+cluster-scoped PodRemediation through a dedicated ClusterRole/ClusterRoleBinding;
+the target-namespace pod Role above cannot grant access to cluster-scoped CRs.
+An executor can watch a specific name using a `metadata.name` field selector
+under resource-name-restricted RBAC. Request discovery can use deterministic
+names derived from its known target Pod UIDs. It must not require unrestricted
+cluster-wide remediation-status writes. Final watch/discovery wiring remains
+an implementation detail to validate.
 
-RBAC matches pod names, not UIDs. A same-name replacement intentionally remains
-within scope. A different generated name requires a grant update. Keeping
-permissions synchronized with membership is the extra lifecycle work compared
-with namespace-wide deletion access.
+Approval includes future Service membership. Rights to change Service selectors,
+EndpointSlices, and matching pod labels must therefore align with this trust
+boundary. Exact-name RBAC alone does not establish trusted membership.
 
-## 5. Action execution
-
-The probe controller records a pending action in `RemoteProbe.status`, identifying
-the probe UID and generation, action ID, target namespace/name/UID, supporting
-round ID, and retained decision evidence. The executor watches that same CR and
-reports the action outcome in status. No separate action or round CR is created.
-Only the designated controller may author pending decisions; probe reporters
-cannot modify them or invoke the executor as a deletion proxy.
-
-Before deletion, the executor verifies:
-
-1. The RemoteProbe still exists, is not terminating, and still enables the
-   action for the request's generation.
-2. The target is a live verified endpoint of the configured Service, in the
-   authorized namespace, with the expected Pod UID.
-3. Fresh probe evidence satisfies the sustained-failure policy and safety gates.
-4. No duplicate or conflicting action is in flight.
-
-Safety gates include sufficient independent off-target probing sources, a
-healthy peer in the same round, available serving capacity, serialized
-remediation per Service, cooldown, and circuit-breaking. Missing/stale evidence,
-single-endpoint Services, and service-wide failures are report-only. Multiple
-RemoteProbes targeting the same Service must not bypass shared action limits.
-Precise thresholds and evidence freshness require agreement before implementation.
-
-Deletion uses a UID precondition. A delayed decision about UID A must not delete
-a same-name replacement with UID B. The replacement continues to be monitored
-and needs its own failure evidence.
-
-Persist action IDs and outcomes in RemoteProbe status so a restart after deletion but before status
-reporting cannot cause another destructive action. A missing original UID is
-reported as already gone, not proof that CHM successfully repaired the Service.
-Recovery requires observing replacement availability and Service health.
-
-The workload controller, not CHM, recreates deleted pods. Deletion does not
-guarantee placement on another node. Direct deletion bypasses PodDisruptionBudget
-eviction admission; the API must disclose this and enforce its own availability
-gates. Supporting PDB-respecting eviction would require a separately defined
-action and permission.
-
-## 6. Resource lifecycle
-
-Use the RemoteProbe UID in managed-resource identities to distinguish deletion
-and recreation of a CR with the same name. The target Service reference is
-immutable initially; retargeting requires recreating the RemoteProbe rather
-than silently transferring an existing approval.
+### Lifecycle and opt-out
 
 | Change | Required reconciliation |
 |--------|-------------------------|
-| Create with `DeletePod` | Register cleanup finalizer before provisioning; create identity, exact-name grants, and executor. Enable actions only after readiness. |
-| Endpoint membership changes | Add new target names and remove departed names; revalidate before every action. |
-| Executor crashes | Restart it and resume from persistent action state without replaying deletion against replacements. |
-| Remove `DeletePod` | Stop accepting actions, revoke deletion grants, remove executor and unused identity; continue report-only probing. |
-| Delete RemoteProbe | Stop probing/actions, revoke grants, remove executor/identity and temporary probe pods, then release the finalizer. Round and action state disappear with the CR. |
+| Create report-only probe | Start monitoring without deletion grants or executor. |
+| Enable `DeletePod` | Register cleanup finalizer before provisioning; create dedicated resources and enable actions only after readiness. |
+| Endpoint membership changes | Update exact-name grants; revalidate membership before every action. |
+| Remove `DeletePod` | Stop admitting actions, revoke deletion grants, resolve outstanding requests before removing the executor and identity; continue monitoring. |
+| Delete RemoteProbe | Stop checks/actions, revoke grants, resolve outstanding remediation requests, remove executors/identities and owned PodProbe resources, then release the finalizer. |
 
-Use owner references to the cluster-scoped RemoteProbe where Kubernetes
-ownership rules permit, as a garbage-collection backstop. Use a finalizer for
-ordered revocation, with idempotent reconciliation after partial failures.
-Do not delete customer workload pods as part of feature cleanup.
+Use the RemoteProbe UID in resource identities so recreating a CR with the same
+name cannot inherit old actions or identities. Initially keep the target Service
+reference immutable; retargeting requires recreating the RemoteProbe.
+Changes to checks invalidate old-generation decisions and start fresh failure
+history for the new configuration.
 
-Revocation and API requests are not transactional. An already authorized or
-accepted deletion may finish while opt-out is being processed; it cannot be
-undone. Do not promise instantaneous cancellation.
+Use owner references where permitted as a garbage-collection backstop, plus a
+finalizer for ordered cleanup. Failed cleanup remains visible and retryable with
+the CR terminating. Provide an administrator recovery procedure and periodic
+orphan cleanup for resources whose owning probe UID no longer exists.
+Cleanup never deletes customer workload pods or shared CHM infrastructure.
+Retain remediation records through their deduplication/suppression period, even
+if their originating RemoteProbe is removed. Do not cascade-delete them with
+that probe; explicit retention cleanup checks expiry and unresolved execution
+before removing them. A new probe cannot bypass an existing Pod UID reservation.
 
-If cleanup fails, expose the error and keep the CR terminating for retry.
-Provide an administrator recovery procedure for unavailable controllers or
-manual finalizer removal, including checking for orphaned grants and executors.
-Periodic orphan reconciliation should remove managed resources whose owning
-RemoteProbe UID no longer exists, without touching unrelated resources.
+Revocation and API requests are not transactional: an already authorized or
+accepted deletion can finish during opt-out and cannot be undone.
 
-## 7. Status and operational visibility
+### Components and deployment
 
-Alongside endpoint health and probe freshness, expose:
+| Component | Responsibility |
+|-----------|----------------|
+| Remote Probe controller | Discover targets, create/watch PodProbe assignments, aggregate results into health, create/watch PodRemediation requests for global admission, and reconcile executors and permissions. |
+| Check executors (short-lived probe pods) | Watch assigned PodProbe resources, run checks from their assigned source nodes, and write raw results to PodProbe status without deletion authority. |
+| Per-probe CHM remediation executor | Watch assigned PodRemediation resources, validate requests, delete exact pod instances, and write execution outcomes to their status. |
 
-- Authorization/executor readiness for the observed generation.
-- Provisioning, forbidden-action, and cleanup failures.
-- Last action ID, target UID, outcome, and recovery observation.
-- Reasons actions were suppressed, such as insufficient evidence or cooldown.
+The AKS deployment mechanism installs the shared Remote Probe controller and its
+bootstrap privileges. Whether that integration uses Eno synth is not established
+by this proposal. After installation, the controller watches RemoteProbe resources
+and dynamically provisions/removes their executors and permissions through
+reconciliation; no external deployment run is needed for each probe.
 
-Emit Events and metrics for actions and failures. Per-probe identities make
-Kubernetes audit records attributable to a probe, but are not an authorization
-substitute. Reporting an action error must not stop report-only health checks.
+Deploy the shared Remote Probe controller **in the customer's cluster**, as a
+Deployment in `kube-system`, following the existing
+[on-demand CheckNodeHealth controller deployment](../../manifests/base/checknodehealth-controller/deployment.yaml).
+It is not hosted on the AKS-managed control plane (CCP).
+Use a dedicated controller ServiceAccount with the explicitly granted bootstrap
+privileges described above. Probe pods and per-probe executors also run in the
+customer's cluster; they remain separate from the shared controller Deployment.
 
-One executor Deployment per probe has an idle resource and rollout cost.
-Capacity limits, target-count/RBAC-size limits, and provisioning rate limits
-must be established before broad rollout; large target sets must fail explicitly
-rather than fall back to unrestricted permissions.
+```mermaid
+flowchart TB
+    subgraph cluster["Customer Kubernetes cluster"]
+        health["RemoteProbe CR<br/>configuration and health status"]
+        checks["PodProbe CR per source run<br/>check assignment and raw results"]
+        remediation["PodRemediation CR per action<br/>immutable request and execution status"]
+        subgraph management["kube-system: shared controller Deployment"]
+            controller["Remote Probe controller"]
+        end
+        subgraph execution["Execution namespace"]
+            probes["Short-lived check executor<br/>per PodProbe source run"]
+            executor["Long-running remediation executor<br/>per action-enabled RemoteProbe"]
+        end
+    end
+    controller -->|"Watch configuration and deletion; update health"| health
+    controller -->|"Create assignments; watch and aggregate results"| checks
+    controller -->|"Create admitted requests; watch outcomes"| remediation
+    controller -.->|"Create and clean up"| probes
+    controller -.->|"Deploy, reconcile, and remove"| executor
+    probes -->|"Watch assignment; write results"| checks
+    executor -->|"Watch assigned requests; write execution status"| remediation
+```
 
-## 8. CoreDNS integration and boundaries
+Dashed arrows show executor lifecycle management; solid arrows show CR
+communication through the Kubernetes API. The controller also cleans up completed
+PodProbe resources and retained PodRemediation resources according to their
+lifecycle policies. Authorization, workload traffic, and metrics are omitted
+from this diagram.
 
-CoreDNS uses the same executor/permission model as customer workloads. A DNS
-probe handler is needed in addition to HTTP/TCP/gRPC: a TCP connection or a
-successful HTTP health endpoint does not establish DNS resolution correctness.
+Check dispatch/results use PodProbe watches/status updates; action dispatch and
+outcomes use PodRemediation watches/status updates. Neither path requires a
+custom authenticated HTTP reporting channel.
+This deployment shares the worker-node failure domain, so controller
+availability and protected system-node placement must be addressed during
+implementation.
 
-Keep direct pod-IP DNS checks separate from Service-IP checks. Direct endpoint
-traffic does not traverse Service VIP load balancing. A Service-only failure
-does not identify a pod to delete. Initial remediation targets Ready-but-remotely
-unreachable endpoints; crash-looping or non-Ready pods need a separate policy.
+### Authorization
 
-Existing DNS discovery and request code can inform implementation, but today's
-checks do not supply this authorization or action lifecycle. The existing
-CheckNodeHealth circuit breaker guards node-condition publication, not
-RemoteProbe deletions; a remediation action budget must be implemented explicitly.
+Kubernetes ServiceAccount authentication and RBAC protect all CR communication.
+Trusted administrators configure RemoteProbe; AKS explicitly grants the shared
+controller the privileges to manage executors, scoped permissions, and internal
+requests. The controller alone writes RemoteProbe health status and creates
+PodProbe and PodRemediation assignments. Check executors can read their assigned
+PodProbe and update only its status. Remediation executors can read their assigned
+PodRemediation, update only its status, and delete only the currently authorized
+pod names in the target namespace. Neither executor can create remediation
+requests, modify assignment specs, change RBAC, or write RemoteProbe status.
+Scope these grants by resource name and namespace as applicable, rather than
+trusting a label or probe reference as an authorization boundary.
 
-## 9. Acceptance scenarios for implementation
+## 2. Check: pod discovery and single-pod health
 
-- Report-only probes create no deletion grants or executors.
-- Unauthorized authors cannot provision or expand remediation permissions.
-- Initial targets receive exact-name permissions; unrelated pods cannot be
-  deleted by the executor's identity.
-- Scaling and rolling updates add/remove names without broadening access.
-- Zero endpoints remove access rather than generating unrestricted rules.
-- Same-name replacements remain monitored; stale UID actions cannot delete them.
-- Insufficient sources, all-endpoint failures, stale evidence, and exhausted
-  budgets suppress actions with visible reasons.
-- Controller/executor restarts and duplicate requests do not repeat actions.
-- Removing the action or CR revokes access and cleans up only dedicated resources.
-- Failed cleanup remains visible and retryable; same-name CR recreation cannot
-  inherit old actions or identities.
-- Overlapping probes and any legacy CoreDNS remediation cannot independently
-  delete replicas past the shared availability budget.
+### Discovery and execution
 
-## 10. Decisions remaining before implementation
+Discover endpoints through the configured Service's EndpointSlices, verifying
+Pod references against live pods and the Service selector. Use pod UIDs, not
+name prefixes, to identify instances. Discover replacements and scaled replicas
+continuously; non-Pod endpoints are never deletion targets.
 
-- Exact RemoteProbe status schema, status size limits, and enforcement of
-  reporter/controller/executor field ownership.
-- Failure/cooldown thresholds, source selection, and minimum serving capacity.
-- How shared Service action budgets survive failover and coordinate executors.
-- AKS feature-enablement consent and privileged provisioning integration.
-- Orphan recovery procedures, scale limits, and executor resource budgets.
+Initially target ready, non-terminating pod endpoints with usable IPs. A missing
+Service or zero eligible endpoints is not Healthy and cannot trigger deletion.
+Crash-looping or non-Ready pods need a separate remediation policy.
+
+Run checks once a minute, with at most one active round per RemoteProbe. For
+**each target pod, use two distinct system nodes, neither the target's node**.
+Sources can be reused across targets when that constraint holds. If two eligible
+remote nodes are unavailable, report insufficient coverage and do not remediate.
+The controller selects sources automatically and verifies actual probe-pod
+placement; a self-reported source-node name is not sufficient.
+
+### Single-check and single-pod health rules
+
+Run every configured check from both required remote sources. Evaluate each
+named check separately:
+
+| Results for one check from the two required sources in one round | Check verdict |
+|---------------------------------------------------|-------------|
+| Both sources pass the check | Healthy |
+| Both report target errors or timeouts | Unhealthy for that round |
+| One passes and one fails | Unknown / inconsistent observations; no remediation |
+| A report is missing, stale, or from an invalid source | Unknown; no remediation |
+
+A failed probe pod or reporting failure is not proof of target failure.
+Keep transport errors/timeouts separate from application-level bad responses;
+the protocol-specific definition of a bad response must be explicit.
+Slow-only results may be reported as Degraded, never used to delete a pod.
+The latency-comparison rule remains a separate decision before implementation.
+
+The pod is Healthy only if all configured checks are Healthy. Any Unhealthy
+check makes the pod Unhealthy for that round; otherwise inconclusive checks make
+the pod Unknown, and slow-only checks can make it Degraded.
+
+**Any one named check can trigger remediation**, but that same check must fail
+from both sources continuously for `failureWindow`. Keep failure history keyed
+by Pod UID, check name, and configuration generation. Failures alternating
+between checks cannot be combined into a continuous failure streak, and passing
+checks do not cancel another check's confirmed failure.
+
+### PodProbe: assignment, reporting, and aggregation
+
+`PodProbe` describes a probe of target pods, not a Kubernetes Pod template.
+It is an internal, namespaced, one-shot check request, never customer input.
+Create one PodProbe per source-node run with a target snapshot and named checks.
+Two source runs contribute results for each target; if a batch includes targets
+on a source node, exclude those measurements and schedule additional runs so
+each target still has two distinct off-node sources.
+
+The controller creates assignments and launches short-lived check executors on
+their assigned nodes. Each executor watches its PodProbe, runs the checks, and
+writes raw results to that resource's status. Each PodProbe has one assigned
+result writer; retry status conflicts without overwriting already recorded results.
+
+The Remote Probe controller watches PodProbe status, correlates results by probe
+UID, generation, round ID, target UID, and check name, and applies the two-source
+and failure-window rules. **Only the controller writes RemoteProbe status**.
+Remediation executors write only their assigned PodRemediation status. Leader
+election and conflict-safe writes protect aggregation across failover.
+
+Kubernetes ServiceAccount authentication and RBAC secure the reporting channel.
+Validate assignment identity and actual source-node placement; reject duplicate,
+obsolete, or mismatched results. A deadline bounds each run; missing reports,
+executor failure, or reporting failure yield Unknown, not confirmed target failure.
+
+The example shows one source checking one target. A second PodProbe for
+`system-2` uses the same probe UID/generation, round ID, target UID, and checks.
+The controller aggregates both before determining the target's verdict.
+
+```yaml
+apiVersion: clusterhealthmonitor.azure.com/v1alpha1
+kind: PodProbe
+metadata:
+  name: orders-round-006-system-1
+  namespace: chm-execution
+spec:
+  remoteProbeRef:
+    name: orders-api-probe
+    uid: "44444444-4444-4444-8444-444444444444"
+    generation: 1
+  roundID: round-006
+  sourceNode: system-1
+  deadline: "2026-12-22T10:05:30Z"
+  timeout: 2s
+  targets:
+  - pod:
+      namespace: shop
+      name: orders-api-7d8f6c-x2k4p
+      uid: "11111111-1111-4111-8111-111111111111"
+    ip: "10.0.3.15"
+    node: worker-3
+  checks:
+  - name: readiness
+    httpGet:
+      port: 8080
+      path: /healthz
+  - name: metrics
+    httpGet:
+      port: 9090
+      path: /metrics
+status:
+  sourceNode: system-1
+  startedAt: "2026-12-22T10:05:00Z"
+  finishedAt: "2026-12-22T10:05:02Z"
+  results:
+  - targetPodUID: "11111111-1111-4111-8111-111111111111"
+    check: readiness
+    observedAt: "2026-12-22T10:05:02Z"
+    state: Unhealthy
+    reason: Timeout
+  - targetPodUID: "11111111-1111-4111-8111-111111111111"
+    check: metrics
+    observedAt: "2026-12-22T10:05:01Z"
+    state: Healthy
+    latencyMillis: 14
+```
+
+`chm-execution` is an illustrative protected namespace, not a finalized name.
+Use ownership/labels to associate runs with their RemoteProbe. After aggregation,
+delete finished PodProbe resources and check pods with bounded retention. Before
+cleanup, copy decision evidence needed by admitted remediation into its request.
+Expired runs also need cleanup; retain enough failure diagnostics for operators
+without keeping an unbounded history.
+
+### Compact RemoteProbe status
+
+Keep RemoteProbe status compact: current overall and per-pod health, a freshness
+timestamp, observed configuration generation, and the last remediation time.
+Do not store active-round target snapshots, per-source responses, per-check
+results, latencies, or failure history in status. Customers submit no status.
+This example shows a current healthy pod and a previous accepted deletion for
+the Service; it is not evidence that the current pod was remediated:
+
+```yaml
+status:
+  observedGeneration: 1
+  lastProbeTime: "2026-12-22T10:00:00Z"
+  state: Healthy
+  lastRemediationTime: "2026-12-22T09:30:03Z"
+  endpoints:
+  - pod:
+      namespace: shop
+      name: orders-api-7d8f6c-x2k4p
+      uid: "11111111-1111-4111-8111-111111111111"
+    state: Healthy
+```
+
+Keep bounded active-round observations and per-check failure-window summaries
+in controller memory. PodProbe persists individual assignments/results, not the
+entire failure window. On restart or leader change, do not mix old assignments
+with newly generated rounds: expire superseded runs and collect a fresh full
+failure window before admitting new requests; never
+infer sustained failure from the summarized Unhealthy state. Existing requests
+remain durable in PodRemediation. Reestablish fresh evidence before executing
+an outstanding request, or skip it if that evidence cannot be confirmed.
+
+Copy the necessary decision evidence into PodRemediation at admission.
+`lastRemediationTime` is the latest `finishedAt` of a `DeleteAccepted` request
+originating from this probe UID. Omit it until one exists; skipped/failed requests
+do not advance it. It records an accepted deletion, not recovery. Keep it at
+probe scope so discovery of replacement pods does not erase it. The controller
+derives it from watched requests; this summary is not the global reservation
+or the sole input for cooldowns. Retained requests preserve coordination state.
+
+Keep the freshness timestamp so stale Healthy status is not interpreted as a
+current observation. Expose provisioning/reporting errors through conditions or
+Events; metrics/logs can carry check-level diagnostics without expanding status.
+
+### CoreDNS checks
+
+CoreDNS needs a DNS probe handler; TCP-connect or HTTP health checks alone do not
+establish DNS correctness. Define query name/type, transport, expected response,
+and timeout. Existing DNS discovery/request code can inform implementation but
+does not provide this remediation lifecycle.
+
+Probe endpoint IPs to identify bad replicas. Service-IP checks are separate:
+direct endpoint traffic does not traverse Service VIP load balancing, and a
+Service-only failure does not identify a pod to delete.
+
+## 3. Remediation trigger: eligibility, concurrency, and tracking
+
+### Per-pod eligibility
+
+A pod is eligible only when all of the following hold:
+
+1. The probe enables `DeletePod`; execution permissions and executor are ready.
+2. At least one named check reports target errors/timeouts from both required
+   off-node sources in each round over `failureWindow`. An application-level
+   error must match that check's failure definition; it does not alone prove
+   a bad node.
+3. There are no gaps for the triggering check: Healthy or Unknown for that check
+   breaks its streak. A missed/expired round cannot advance its failure window.
+4. At least one other endpoint of the same Service is Healthy in the current
+   round and passes the same triggering check from both sources. A peer passing
+   only a different check is insufficient. Single-endpoint and all-endpoint
+   failures are report-only.
+5. The same Pod UID is still a valid target and is not terminating.
+6. No action already targets that UID; cooldown, repeat-action suppression,
+   circuit-breaker, and serving-capacity gates permit admission.
+
+The controller records suppressed-action reasons. A Degraded-only verdict never
+qualifies. Source count is fixed at two initially; exact round freshness, recovery
+timeouts, and action-budget thresholds still require agreement.
+
+Keep monitoring continuously while requests are outstanding. In-flight UID
+reservations suppress duplicate actions, not checks. Stop targeting removed pod
+instances through normal discovery; replacements start fresh health histories.
+Revalidate current failure evidence and healthy peers before deletion. Stale or
+no-longer-confirmed evidence must produce an explicit non-execution outcome,
+not deletion based only on the saved request.
+
+### Concurrency and admission
+
+Eligibility is per pod; admission is controlled by a shared Service budget.
+Several pods may qualify at once without all being deleted immediately.
+
+**Initial conservative policy: one active remediation per Service**, owned by
+its sole RemoteProbe. Outstanding PodRemediation requests consume that budget.
+After a deletion is accepted, keep the Service gate closed until health
+observations meet the recovery policy or its bounded timeout is handled;
+execution completion alone does not establish available serving capacity.
+No recovery phase is stored in RemoteProbe action state.
+Continue checking pods while a request is outstanding.
+Revalidate queued candidates with fresh evidence before admitting another action.
+Different Services may have active actions concurrently, subject to a broader
+budget and deduplication for overlapping target Pod UIDs.
+
+**Global pod limit: at most one active remediation per Pod UID**, across all
+RemoteProbes, Services, and executors in the cluster. A pod may belong to multiple
+Services; separate probes must not independently remediate the same instance.
+This limit is distinct from the per-Service budget, which limits actions against
+different pods.
+
+The shared controller coordinates admission by creating a cluster-scoped
+PodRemediation with a deterministic name derived from action type and Pod UID.
+Competing creates for the same action/UID are atomic: one succeeds and others
+receive `AlreadyExists`. Never use a fresh name to bypass an existing request.
+Hold the reservation while execution is unresolved; retain the completed
+record through the suppression period. Other probes expose
+`AlreadyBeingRemediated` rather than dispatching another action for that UID.
+Each executor also deduplicates request UIDs and serializes execution for the same
+UID locally; local serialization alone cannot enforce the cluster-wide limit.
+
+The controller watches PodRemediation resources across all probes. On failover,
+rebuild reservations and Service gates from outstanding and retained completed
+requests plus health observations before admitting new work. If ownership is
+conflicting or cannot be established, block affected work and report the conflict.
+Watching a cached list is not a lock: atomic creation protects the same action/UID;
+shared budget admission for different pods must still be serialized by the active
+controller, not independent per-probe workers.
+A new Pod UID is a different target and never inherits an old action.
+
+When Services overlap, count an admitted action against the budgets of every
+monitored Service containing the target pod, not just the initiating probe's
+Service. Revalidate affected membership and budgets before deletion.
+
+Each action has its own CR, so different executors do not contend on one action
+list in RemoteProbe status. Increasing same-Service concurrency later still
+requires an explicit serving-capacity budget; separate CRs do not imply unlimited
+concurrency.
+
+A Service-wide post-action observation/suppression window and circuit-breaker
+thresholds must be defined before implementation. Do not silently adopt
+unlimited retries. The existing CheckNodeHealth breaker guards node-condition
+publication, not RemoteProbe deletions.
+
+### Action tracking and execution
+
+PodRemediation is a cluster-scoped, one-shot request, following the existing
+CheckNodeHealth spec/status pattern:
+
+- The Remote Probe controller owns admission and creates the immutable spec.
+- The assigned per-probe executor watches requests and alone writes their status.
+- The Remote Probe controller watches execution status to coordinate budgets
+  and suppression across probes.
+
+The spec identifies the originating probe UID/generation, target Pod UID, action,
+supporting check/evidence, affected Services, and execution expiry. Only an
+authorized controller can create requests; labels and probe references are not
+authorization by themselves. Executors validate assignment to their owning probe,
+current opt-in/generation, target membership/UID, evidence freshness, and budgets
+before executing. They never alter the request to target another pod.
+
+Use minimal status: `startedAt`, `finishedAt`, `outcome`, and an optional reason
+and message. No Pending/Executing/ObservingRecovery phase machine is required.
+An unfinished request is unresolved; explicit outcomes include `DeleteAccepted`,
+`TargetAlreadyGone`, `Skipped`, and `Failed`. Errors must not look like successful
+execution. Report outcomes directly through the Kubernetes status subresource
+with resource-version conflict retries; no executor-to-controller HTTP API is
+needed.
+
+Persist the request before execution. Use Pod UID preconditions for deletion.
+After a restart, reconcile the same request; never replay a finished request.
+If the original UID is already gone, report `TargetAlreadyGone` rather than
+delete a replacement or claim that CHM performed the deletion. A lost delete
+response may leave the exact attribution unknown; do not claim exactly-once
+execution.
+
+An expired request cannot start a new delete attempt. Expiry alone is not proof
+that a previously dispatched delete has finished. Resolve outstanding attempts
+before freeing their reservations or cleaning up executors. If the probe was
+removed or opt-in withdrawn before execution, record a non-execution outcome;
+the shared controller needs a recovery path for requests whose executor is
+unavailable, without racing an executor status writer.
+
+`DeleteAccepted` means the API accepted deletion, not that the pod has disappeared
+or the Service recovered. Continuous RemoteProbe checks and live discovery
+establish health independently. Define a bounded Service recovery gate and
+explicit timeout reporting before implementation.
+
+The workload controller recreates pods, not CHM. Direct deletion bypasses PDB
+eviction admission and must be disclosed; enforce serving-capacity gates.
+PDB-respecting eviction needs a separately defined action and permission.
+Deletion does not guarantee relocation to another node. Node quarantine, repair,
+and workload-specific actions are separately authorized capabilities.
+
+CHM is the common pod-remediation executor for CoreDNS and customer workloads.
+Disable overlapping AKS operator remediation before enabling CHM for CoreDNS;
+CoreDNS deployment/configuration ownership does not change.
+
+### Example: health CR and one-shot remediation CR
+
+These are illustrative controller-managed results and requests, not extra
+manifests customers submit. Field names are proposed.
+
+**1. Current health stays in RemoteProbe.** Pod A's `readiness` check fails
+from both sources for five minutes while `metrics` passes. Peer B is Healthy.
+Only the aggregate state is published; per-check evidence is internal until
+copied into a remediation request. Normal checks continue during execution.
+
+```yaml
+apiVersion: clusterhealthmonitor.azure.com/v1alpha1
+kind: RemoteProbe
+metadata:
+  name: orders-api-probe
+  uid: "44444444-4444-4444-8444-444444444444"
+  generation: 1
+status:
+  observedGeneration: 1
+  lastProbeTime: "2026-12-22T10:05:00Z"
+  state: Unhealthy
+  endpoints:
+  - pod:
+      namespace: shop
+      name: orders-api-7d8f6c-x2k4p
+      uid: "11111111-1111-4111-8111-111111111111"
+    state: Unhealthy
+  - pod:
+      namespace: shop
+      name: orders-api-7d8f6c-m8q1z
+      uid: "22222222-2222-4222-8222-222222222222"
+    state: Healthy
+```
+
+**2. Admission creates PodRemediation.** The controller creates this request
+only after checking the global UID reservation and all affected Service budgets.
+Its deterministic name prevents another probe from admitting the same delete.
+
+```yaml
+apiVersion: clusterhealthmonitor.azure.com/v1alpha1
+kind: PodRemediation
+metadata:
+  name: delete-11111111-1111-4111-8111-111111111111
+spec:
+  remoteProbeRef:
+    name: orders-api-probe
+    uid: "44444444-4444-4444-8444-444444444444"
+    generation: 1
+  action: DeletePod
+  podRef:
+    namespace: shop
+    name: orders-api-7d8f6c-x2k4p
+    uid: "11111111-1111-4111-8111-111111111111"
+  affectedServices:
+  - namespace: shop
+    name: orders-api
+  requestedAt: "2026-12-22T10:05:01Z"
+  expiresAt: "2026-12-22T10:05:30Z"
+  evidence:
+    roundID: round-006
+    check: readiness
+    failingSince: "2026-12-22T10:00:00Z"
+    confirmedAt: "2026-12-22T10:05:00Z"
+    sourceNodes: [system-1, system-2]
+    healthyPeerUID: "22222222-2222-4222-8222-222222222222"
+```
+
+The evidence summary is abbreviated: retain enough bounded observations to
+verify continuity, source outcomes, and freshness. A source-name list is not
+authorization. The example expiry is illustrative, not a finalized default.
+
+**3. Executor reports directly to PodRemediation status.** It records start
+time, performs the UID-preconditioned delete, then records the API outcome.
+The controller watches this update; the executor does not write RemoteProbe.
+
+```yaml
+status:
+  startedAt: "2026-12-22T10:05:02Z"
+  finishedAt: "2026-12-22T10:05:03Z"
+  outcome: DeleteAccepted
+```
+
+The controller reflects this accepted deletion in RemoteProbe's
+`lastRemediationTime`, without storing execution details there.
+
+If execution is no longer authorized, an example terminal status is:
+
+```yaml
+status:
+  finishedAt: "2026-12-22T10:05:02Z"
+  outcome: Skipped
+  reason: ProbeOptOut
+  message: DeletePod is no longer enabled on the originating RemoteProbe
+```
+
+**4. Recovery appears in RemoteProbe health.** Normal discovery finds C and
+fresh checks show both C and B Healthy. PodRemediation retains A's target UID
+and execution outcome; there is no recovery phase to update.
+
+```yaml
+status:
+  lastProbeTime: "2026-12-22T10:06:00Z"
+  state: Healthy
+  lastRemediationTime: "2026-12-22T10:05:03Z"
+  endpoints:
+  - pod:
+      namespace: shop
+      name: orders-api-7d8f6c-p9r2s
+      uid: "33333333-3333-4333-8333-333333333333"
+    state: Healthy
+  - pod:
+      namespace: shop
+      name: orders-api-7d8f6c-m8q1z
+      uid: "22222222-2222-4222-8222-222222222222"
+    state: Healthy
+```
+
+Health observations do not prove C is A's replacement or that deletion caused
+recovery. Retain the completed request through the suppression period before
+cleanup. Request retention must not become an unbounded history.
+
+### Validation and decisions before implementation
+
+Acceptance scenarios:
+
+- Opt-in provisions exact-name grants; action removal/CR deletion revokes them.
+- Scaling, zero endpoints, and same-name replacements never broaden permissions.
+- Both-source failure, disagreement, missing reports, and insufficient source
+  nodes produce the specified health verdicts.
+- Duplicate Service registrations cannot activate multiple probes, including
+  concurrent creates.
+- A single named check can qualify while another passes; alternating failures
+  cannot accumulate across checks and healthy-peer evidence covers the same check.
+- Failure-window gaps, all-endpoint failures, stale evidence, and exhausted budgets
+  suppress actions visibly.
+- Health updates and executor outcomes use different CRs; executor retries
+  preserve their own status and never write RemoteProbe action state.
+- Two source PodProbe results aggregate into one target verdict; each check
+  executor writes only its assigned result CR. Late/mismatched results are
+  rejected, and missing results cannot trigger remediation.
+- Finished/expired PodProbe resources and check pods are cleaned up without
+  removing evidence still needed by an admitted remediation.
+- RemoteProbe status contains no per-source/per-check history; controller restart
+  rebuilds a full failure window before new admission rather than trusting a
+  persisted Unhealthy summary.
+- Last remediation time advances only for accepted deletions; normal recovery
+  changes health without changing that timestamp.
+- Overlapping probes respect Service budgets and target UID deduplication.
+- Two probes for overlapping Services cannot admit concurrent actions for the
+  same Pod UID; failover reconstructs ownership before allowing new admissions.
+- Concurrent creates for the same action/UID yield one PodRemediation, including
+  when the probes refer to different Services.
+- Checks continue while requests are outstanding; stale evidence blocks deletion
+  and replacement UIDs never inherit old decisions.
+- Failover rebuilds reservations and suppression from retained requests; cleanup
+  cannot release an unresolved deletion or bypass opt-out.
+- Cleanup failures remain retryable without deleting customer workload pods.
+
+Decisions remaining:
+
+- Exact RemoteProbe, PodProbe, and PodRemediation schemas, assignment-scoped
+  executor RBAC, and check-result retention limits.
+- Exact-name executor request discovery/watch permissions and safe recovery of
+  unfinished requests when their executor is unavailable.
+- Race-safe enforcement of one RemoteProbe per Service.
+- Status/target-count limits, executor resource budgets, and provisioning limits.
+- Freshness, request expiry/retention, recovery timeout, minimum serving capacity, cooldown, Service-wide
+  repeat suppression, and cluster-level circuit-breaker policy.
+- Durable shared admission coordination across Services/probes and failover.
+- AKS feature consent/provisioning integration and orphan recovery procedures.
