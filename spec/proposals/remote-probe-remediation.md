@@ -1,4 +1,4 @@
-# Proposal: Remote Probe remediation authorization and lifecycle
+# Proposal: Remote Probe checks and remediation lifecycle
 
 **Status:** Draft; design only. This proposal does not add a CRD, controller, RBAC
 manifest, or working remediation feature.
