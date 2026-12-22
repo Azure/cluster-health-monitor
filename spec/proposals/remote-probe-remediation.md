@@ -49,6 +49,7 @@ spec:
       path: /metrics
   timeout: 2s
   failureWindow: 5m
+  sourceNodeCount: 2
   actions:
   - DeletePod
 ```
@@ -242,37 +243,66 @@ Initially target ready, non-terminating pod endpoints with usable IPs. A missing
 Service or zero eligible endpoints is not Healthy and cannot trigger deletion.
 Crash-looping or non-Ready pods need a separate remediation policy.
 
-Run checks once a minute, with at most one active round per RemoteProbe. For
-**each target pod, use two distinct system nodes, neither the target's node**.
-Sources can be reused across targets when that constraint holds. If two eligible
-remote nodes are unavailable, report insufficient coverage and do not remediate.
+Run checks once a minute, with at most one active round per RemoteProbe.
+`spec.sourceNodeCount` is a positive integer, defaulting to 2. A value of 1 is
+allowed only for report-only monitoring; reject `DeletePod` configurations with
+fewer than 2 required sources.
+For each target pod, use the configured number of distinct existing nodes from
+either system or user node pools; source nodes are not restricted to system pools.
+Exclude the target's node. Sources can be reused across targets when that
+constraint holds. If too few eligible remote nodes are available, report
+insufficient coverage and do not remediate; never silently lower the count.
+
+Select Ready, supported Linux nodes that are not being deleted or drained.
+Respect workload-isolation policies, taints/tolerations, and resource headroom
+when choosing sources. Node-pool membership alone is not a health guarantee.
+The exact rotation/randomization algorithm remains an implementation decision.
+
+As with the on-demand checker, pin each check executor to its selected existing
+node using `spec.nodeName`, rather than leaving an unschedulable check pod for
+the scheduler/autoscaler to place. NodeName bypasses normal scheduling, so the
+controller must perform eligibility checks before binding; it must not use that
+bypass to ignore placement restrictions. Do not provision nodes for checks.
+If a selected source cannot start or finish by the deadline, report Unknown
+and apply the insufficient-evidence rule instead of requesting new capacity.
+
+User-node checks still consume CPU, memory, pod/IP capacity, network bandwidth,
+and possibly image-pull resources alongside customer workloads. Use bounded
+resource requests/limits, deadlines, and execution concurrency to contain this
+overhead; do not preempt customer workloads to run checks. This policy avoids
+direct scheduler-driven scale-up for check pods, not all indirect effects of
+resource consumption. It does not change placement of the shared controller
+or long-running remediation executors.
+
 The controller selects sources automatically and verifies actual probe-pod
 placement; a self-reported source-node name is not sufficient.
 
 ### Single-check and single-pod health rules
 
-Run every configured check from both required remote sources. Evaluate each
+Run every configured check from all required remote sources. Evaluate each
 named check separately:
 
-| Results for one check from the two required sources in one round | Check verdict |
+| Results for one check from the configured sources in one round | Check verdict |
 |---------------------------------------------------|-------------|
-| Both sources pass the check | Healthy |
-| Both report target errors or timeouts | Unhealthy for that round |
-| One passes and one fails | Unknown / inconsistent observations; no remediation |
+| All required sources pass the check | Healthy |
+| All required sources report target errors or timeouts | Unhealthy for that round |
+| Sources disagree | Unknown / inconsistent observations; no remediation |
 | A report is missing, stale, or from an invalid source | Unknown; no remediation |
 
 A failed probe pod or reporting failure is not proof of target failure.
 Keep transport errors/timeouts separate from application-level bad responses;
 the protocol-specific definition of a bad response must be explicit.
-Slow-only results may be reported as Degraded, never used to delete a pod.
-The latency-comparison rule remains a separate decision before implementation.
+Responses that pass the configured check within its timeout are successful.
+Latency may be recorded for diagnostics but does not independently trigger
+remediation.
 
 The pod is Healthy only if all configured checks are Healthy. Any Unhealthy
 check makes the pod Unhealthy for that round; otherwise inconclusive checks make
-the pod Unknown, and slow-only checks can make it Degraded.
+the pod Unknown.
 
 **Any one named check can trigger remediation**, but that same check must fail
-from both sources continuously for `failureWindow`. Keep failure history keyed
+from all required sources continuously for `failureWindow`, with at least two
+sources for remediation. A one-source failure is report-only. Keep failure history keyed
 by Pod UID, check name, and configuration generation. Failures alternating
 between checks cannot be combined into a continuous failure streak, and passing
 checks do not cancel another check's confirmed failure.
@@ -282,9 +312,9 @@ checks do not cancel another check's confirmed failure.
 `PodProbe` describes a probe of target pods, not a Kubernetes Pod template.
 It is an internal, namespaced, one-shot check request, never customer input.
 Create one PodProbe per source-node run with a target snapshot and named checks.
-Two source runs contribute results for each target; if a batch includes targets
+The configured number of source runs contribute results for each target; if a batch includes targets
 on a source node, exclude those measurements and schedule additional runs so
-each target still has two distinct off-node sources.
+each target still has the configured number of distinct off-node sources.
 
 The controller creates assignments and launches short-lived check executors on
 their assigned nodes. Each executor watches its PodProbe, runs the checks, and
@@ -292,7 +322,7 @@ writes raw results to that resource's status. Each PodProbe has one assigned
 result writer; retry status conflicts without overwriting already recorded results.
 
 The Remote Probe controller watches PodProbe status, correlates results by probe
-UID, generation, round ID, target UID, and check name, and applies the two-source
+UID, generation, round ID, target UID, and check name, and applies the all-source
 and failure-window rules. **Only the controller writes RemoteProbe status**.
 Remediation executors write only their assigned PodRemediation status. Leader
 election and conflict-safe writes protect aggregation across failover.
@@ -423,22 +453,23 @@ Service-only failure does not identify a pod to delete.
 A pod is eligible only when all of the following hold:
 
 1. The probe enables `DeletePod`; execution permissions and executor are ready.
-2. At least one named check reports target errors/timeouts from both required
+2. At least two sources are configured. At least one named check reports target
+   errors/timeouts from all required
    off-node sources in each round over `failureWindow`. An application-level
    error must match that check's failure definition; it does not alone prove
    a bad node.
 3. There are no gaps for the triggering check: Healthy or Unknown for that check
    breaks its streak. A missed/expired round cannot advance its failure window.
 4. At least one other endpoint of the same Service is Healthy in the current
-   round and passes the same triggering check from both sources. A peer passing
+   round and passes the same triggering check from all its required sources. A peer passing
    only a different check is insufficient. Single-endpoint and all-endpoint
    failures are report-only.
 5. The same Pod UID is still a valid target and is not terminating.
 6. No action already targets that UID; cooldown, repeat-action suppression,
    circuit-breaker, and serving-capacity gates permit admission.
 
-The controller records suppressed-action reasons. A Degraded-only verdict never
-qualifies. Source count is fixed at two initially; exact round freshness, recovery
+The controller records suppressed-action reasons.
+Source count defaults to two and is configurable; exact round freshness, recovery
 timeouts, and action-budget thresholds still require agreement.
 
 Keep monitoring continuously while requests are outstanding. In-flight UID
@@ -686,6 +717,11 @@ Acceptance scenarios:
 - Scaling, zero endpoints, and same-name replacements never broaden permissions.
 - Both-source failure, disagreement, missing reports, and insufficient source
   nodes produce the specified health verdicts.
+- Source count defaults to 2; 1 is report-only and cannot enable DeletePod.
+  Higher counts require all configured sources to agree; insufficient coverage
+  never silently reduces the configured requirement.
+- System and user nodes are eligible sources under the same placement rules;
+  check pods bind to existing nodes without requesting node provisioning.
 - Duplicate Service registrations cannot activate multiple probes, including
   concurrent creates.
 - A single named check can qualify while another passes; alternating failures
