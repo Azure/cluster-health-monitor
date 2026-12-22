@@ -8,6 +8,7 @@ import (
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/klog/v2"
@@ -34,9 +35,6 @@ const (
 	// HealthSignalKind is the kind string for HealthSignal resources
 	HealthSignalKind = "HealthSignal"
 
-	// healthSignalOwnerUIDIndex is the field index for HealthSignal by owner UID
-	healthSignalOwnerUIDIndex = ".metadata.ownerReferences.healthSignal.uid"
-
 	// checkNodeHealthOwnerUIDIndex is the field index for CheckNodeHealth by owner UID
 	checkNodeHealthOwnerUIDIndex = ".metadata.ownerReferences.checkNodeHealth.uid"
 )
@@ -55,20 +53,6 @@ type HealthCheckRequestReconciler struct {
 
 // SetupWithManager sets up the controller with the Manager
 func (r *HealthCheckRequestReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// Set up field indexer to find HealthSignals by owner UID, so that we can efficiently find the HealthSignal associated with a HealthCheckRequest
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &healthv1alpha1.HealthSignal{}, healthSignalOwnerUIDIndex, func(obj client.Object) []string {
-		hs := obj.(*healthv1alpha1.HealthSignal)
-		var uids []string
-		for _, ref := range hs.OwnerReferences {
-			if ref.Kind == HealthCheckRequestKind {
-				uids = append(uids, string(ref.UID))
-			}
-		}
-		return uids
-	}); err != nil {
-		return err
-	}
-
 	// Set up field indexer to find CheckNodeHealths by owner UID, so that we can efficiently find the CheckNodeHealth associated with a HealthSignal
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &chmv1alpha1.CheckNodeHealth{}, checkNodeHealthOwnerUIDIndex, func(obj client.Object) []string {
 		cnh := obj.(*chmv1alpha1.CheckNodeHealth)
@@ -175,19 +159,22 @@ func (r *HealthCheckRequestReconciler) Reconcile(ctx context.Context, req ctrl.R
 
 // ensureHealthSignal creates or retrieves the HealthSignal for the given HealthCheckRequest
 func (r *HealthCheckRequestReconciler) ensureHealthSignal(ctx context.Context, hcr *healthv1alpha1.HealthCheckRequest) (*healthv1alpha1.HealthSignal, error) {
-	// Find HealthSignal owned by this HealthCheckRequest using the field index
-	healthSignalList := &healthv1alpha1.HealthSignalList{}
-	if err := r.List(ctx, healthSignalList, client.MatchingFields{healthSignalOwnerUIDIndex: string(hcr.UID)}); err != nil {
-		return nil, fmt.Errorf("failed to list HealthSignals by owner UID: %w", err)
-	}
-
-	if len(healthSignalList.Items) > 0 {
-		// Return the first (and should be only) HealthSignal owned by this HealthCheckRequest
-		return &healthSignalList.Items[0], nil
+	// Other providers can own signals for the same request; only reuse CHM's named signal.
+	healthSignalName := strings.ToLower(fmt.Sprintf("%s-%s", hcr.Name, HealthSignalSource))
+	existing := &healthv1alpha1.HealthSignal{}
+	if err := r.Get(ctx, client.ObjectKey{Name: healthSignalName}, existing); err == nil {
+		for _, ref := range existing.OwnerReferences {
+			if ref.APIVersion == healthv1alpha1.GroupVersion.String() &&
+				ref.Kind == HealthCheckRequestKind && ref.Name == hcr.Name && ref.UID == hcr.UID {
+				return existing, nil
+			}
+		}
+		return nil, fmt.Errorf("HealthSignal %q is not owned by HealthCheckRequest %q (UID %s)", healthSignalName, hcr.Name, hcr.UID)
+	} else if !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("failed to get HealthSignal %q: %w", healthSignalName, err)
 	}
 
 	// Create new HealthSignal with naming convention: {hcrName}-{source} (lowercase for RFC 1123)
-	healthSignalName := strings.ToLower(fmt.Sprintf("%s-%s", hcr.Name, HealthSignalSource))
 	healthSignal := &healthv1alpha1.HealthSignal{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: healthSignalName,

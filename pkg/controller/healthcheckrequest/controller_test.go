@@ -2,9 +2,11 @@ package healthcheckrequest
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -28,20 +30,111 @@ func newScheme() *runtime.Scheme {
 	return scheme
 }
 
+func TestReconcilePreservesOtherProviderSignal(t *testing.T) {
+	for _, existingCHMSignal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existingCHMSignal=%t", existingCHMSignal), func(t *testing.T) {
+			ctx := context.Background()
+			scheme := newScheme()
+			now := metav1.Now()
+			hcr := &healthv1alpha1.HealthCheckRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-hcr", UID: types.UID("test-hcr-uid")},
+				Spec: healthv1alpha1.HealthCheckRequestSpec{
+					Scope:     healthv1alpha1.HealthCheckRequestScopeNode,
+					TargetRef: &healthv1alpha1.TargetRef{Name: "test-node"},
+				},
+			}
+			manual := &healthv1alpha1.HealthSignal{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "a-manual-lab-a",
+					UID:    types.UID("manual-uid"),
+					Labels: map[string]string{"health.aks.io/provider": "lab-a"},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: healthv1alpha1.GroupVersion.String(),
+						Kind:       HealthCheckRequestKind,
+						Name:       hcr.Name,
+						UID:        hcr.UID,
+					}},
+				},
+				Spec: healthv1alpha1.HealthSignalSpec{Type: healthv1alpha1.NodeHealth},
+				Status: healthv1alpha1.HealthSignalStatus{Conditions: []metav1.Condition{{
+					Type:               "Ready",
+					Status:             metav1.ConditionUnknown,
+					Reason:             "ManualWaiting",
+					Message:            "Operator has not approved",
+					LastTransitionTime: now,
+				}}},
+			}
+			objects := []client.Object{hcr, manual}
+			chmName := "test-hcr-clusterhealthmonitor"
+			if existingCHMSignal {
+				hs := manual.DeepCopy()
+				hs.Name = chmName
+				hs.UID = types.UID("chm-uid")
+				hs.Labels = nil
+				hs.Status.Conditions = nil
+				objects = append(objects, hs)
+			}
+			c := newFakeClientBuilder(scheme).WithObjects(objects...).Build()
+			before := &healthv1alpha1.HealthSignal{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(manual), before); err != nil {
+				t.Fatal(err)
+			}
+			r := &HealthCheckRequestReconciler{Client: c, Scheme: scheme}
+			req := ctrl.Request{NamespacedName: client.ObjectKey{Name: hcr.Name}}
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+
+			hs := &healthv1alpha1.HealthSignal{}
+			if err := c.Get(ctx, client.ObjectKey{Name: chmName}, hs); err != nil {
+				t.Fatalf("CHM must create or reuse its own signal: %v", err)
+			}
+			cnhList := &chmv1alpha1.CheckNodeHealthList{}
+			if err := c.List(ctx, cnhList); err != nil {
+				t.Fatal(err)
+			}
+			if len(cnhList.Items) != 1 || cnhList.Items[0].Name != chmName {
+				t.Fatalf("expected only CHM's CheckNodeHealth, got %v", cnhList.Items)
+			}
+			cnh := &cnhList.Items[0]
+			if !metav1.IsControlledBy(cnh, hs) {
+				t.Fatal("CheckNodeHealth must be owned by CHM's signal")
+			}
+			cnh.Status.FinishedAt = &now
+			cnh.Status.Conditions = []metav1.Condition{{
+				Type:               ConditionTypeHealthy,
+				Status:             metav1.ConditionTrue,
+				Reason:             "CheckPassed",
+				Message:            "PodNetwork: Healthy\nPodStartup: Healthy",
+				LastTransitionTime: now,
+			}}
+			if err := c.Status().Update(ctx, cnh); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Get(ctx, client.ObjectKey{Name: chmName}, hs); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(cnh.Status.Conditions, hs.Status.Conditions); diff != "" {
+				t.Errorf("CHM signal conditions mismatch (-want +got):\n%s", diff)
+			}
+			got := &healthv1alpha1.HealthSignal{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(manual), got); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(before, got); diff != "" {
+				t.Errorf("other provider's signal changed (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func newFakeClientBuilder(scheme *runtime.Scheme) *fake.ClientBuilder {
 	return fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&healthv1alpha1.HealthSignal{}, &chmv1alpha1.CheckNodeHealth{}).
-		WithIndex(&healthv1alpha1.HealthSignal{}, healthSignalOwnerUIDIndex, func(obj client.Object) []string {
-			hs := obj.(*healthv1alpha1.HealthSignal)
-			var uids []string
-			for _, ref := range hs.OwnerReferences {
-				if ref.Kind == "HealthCheckRequest" {
-					uids = append(uids, string(ref.UID))
-				}
-			}
-			return uids
-		}).
 		WithIndex(&chmv1alpha1.CheckNodeHealth{}, checkNodeHealthOwnerUIDIndex, func(obj client.Object) []string {
 			cnh := obj.(*chmv1alpha1.CheckNodeHealth)
 			var uids []string
@@ -52,6 +145,71 @@ func newFakeClientBuilder(scheme *runtime.Scheme) *fake.ClientBuilder {
 			}
 			return uids
 		})
+}
+
+func TestReconcileRejectsHealthSignalNameCollision(t *testing.T) {
+	owner := metav1.OwnerReference{
+		APIVersion: healthv1alpha1.GroupVersion.String(),
+		Kind:       HealthCheckRequestKind,
+		Name:       "test-hcr",
+		UID:        types.UID("current-uid"),
+	}
+	for _, field := range []string{"missing", "apiVersion", "kind", "name", "uid"} {
+		t.Run(field, func(t *testing.T) {
+			ref := owner
+			switch field {
+			case "apiVersion":
+				ref.APIVersion = "other.example.com/v1"
+			case "kind":
+				ref.Kind = "OtherRequest"
+			case "name":
+				ref.Name = "other-request"
+			case "uid":
+				ref.UID = types.UID("previous-request-uid")
+			}
+			hs := &healthv1alpha1.HealthSignal{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "test-hcr-clusterhealthmonitor",
+					OwnerReferences: []metav1.OwnerReference{ref},
+				},
+			}
+			if field == "missing" {
+				hs.OwnerReferences = nil
+			}
+			hcr := &healthv1alpha1.HealthCheckRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: owner.Name, UID: owner.UID},
+				Spec: healthv1alpha1.HealthCheckRequestSpec{
+					Scope:     healthv1alpha1.HealthCheckRequestScopeNode,
+					TargetRef: &healthv1alpha1.TargetRef{Name: "test-node"},
+				},
+			}
+			ctx := context.Background()
+			scheme := newScheme()
+			c := newFakeClientBuilder(scheme).WithObjects(hcr, hs).Build()
+			before := &healthv1alpha1.HealthSignal{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(hs), before); err != nil {
+				t.Fatal(err)
+			}
+			r := &HealthCheckRequestReconciler{Client: c, Scheme: scheme}
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(hcr)}); err == nil {
+				t.Fatal("expected an error for a conflicting HealthSignal owner")
+			}
+			after := &healthv1alpha1.HealthSignal{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(hs), after); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(before, after); diff != "" {
+				t.Errorf("conflicting signal changed (-want +got):\n%s", diff)
+			}
+			cnhList := &chmv1alpha1.CheckNodeHealthList{}
+			if err := c.List(ctx, cnhList); err != nil {
+				t.Fatal(err)
+			}
+			if len(cnhList.Items) != 0 {
+				t.Fatal("must not create a CheckNodeHealth for a conflicting signal")
+			}
+		})
+	}
 }
 
 func TestReconcile(t *testing.T) {
@@ -181,7 +339,7 @@ func TestReconcile(t *testing.T) {
 				}
 				hs := &healthv1alpha1.HealthSignal{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "existing-hs",
+						Name: "test-unip-clusterhealthmonitor",
 						UID:  types.UID("existing-hs-uid"),
 						OwnerReferences: []metav1.OwnerReference{
 							{
@@ -235,8 +393,8 @@ func TestReconcile(t *testing.T) {
 				if err := c.List(ctx, hsList); err != nil {
 					t.Fatalf("Failed to list HealthSignals: %v", err)
 				}
-				if hsList.Items[0].Name != "existing-hs" {
-					t.Errorf("Expected existing HealthSignal 'existing-hs', got %s", hsList.Items[0].Name)
+				if hsList.Items[0].Name != "test-unip-clusterhealthmonitor" {
+					t.Errorf("Expected existing HealthSignal 'test-unip-clusterhealthmonitor', got %s", hsList.Items[0].Name)
 				}
 
 				// Verify the existing CheckNodeHealth was reused

@@ -58,6 +58,13 @@ Automated producers set the annotation `clusterhealthmonitor.azure.com/trigger`:
 Both triggers exclude GPU checks (§5.5). Manual CNHs need no annotation or explicit GPU opt-in.
 An absent or unrecognized trigger leaves GPU eligibility unchanged, subject to the existing HealthSignal-owner exclusion.
 
+For AKS HealthCheckRequests, the HealthCheckRequest controller creates or reuses only
+the HealthSignal named `<request-name>-clusterhealthmonitor` (lowercase), and copies
+the CNH result into that signal. Other providers may attach their own HealthSignals
+to the same request; CHM does not modify them. If its expected signal name already
+exists without an owner reference matching the current request's API version, kind,
+name and UID, reconciliation returns an error rather than adopting it.
+
 ## 4. Output
 
 ### 4.1 CNH status
