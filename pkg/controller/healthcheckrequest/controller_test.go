@@ -67,10 +67,11 @@ func TestReconcilePreservesOtherProviderSignal(t *testing.T) {
 			objects := []client.Object{hcr, manual}
 			chmName := "test-hcr-clusterhealthmonitor"
 			if existingCHMSignal {
+				chmName = "existing-chm-signal"
 				hs := manual.DeepCopy()
 				hs.Name = chmName
 				hs.UID = types.UID("chm-uid")
-				hs.Labels = map[string]string{"test.example.com/existing": "keep"}
+				hs.Labels = map[string]string{"health.aks.io/provider": "ClusterHealthMonitor"}
 				hs.Status.Conditions = nil
 				objects = append(objects, hs)
 			}
@@ -91,9 +92,6 @@ func TestReconcilePreservesOtherProviderSignal(t *testing.T) {
 			}
 			if got := hs.Labels["health.aks.io/provider"]; got != "ClusterHealthMonitor" {
 				t.Errorf("provider label = %q, want ClusterHealthMonitor", got)
-			}
-			if existingCHMSignal && hs.Labels["test.example.com/existing"] != "keep" {
-				t.Error("backfilling provider label removed an existing label")
 			}
 			cnhList := &chmv1alpha1.CheckNodeHealthList{}
 			if err := c.List(ctx, cnhList); err != nil {
@@ -141,6 +139,7 @@ func newFakeClientBuilder(scheme *runtime.Scheme) *fake.ClientBuilder {
 	return fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&healthv1alpha1.HealthSignal{}, &chmv1alpha1.CheckNodeHealth{}).
+		WithIndex(&healthv1alpha1.HealthSignal{}, healthSignalOwnerUIDIndex, healthSignalRequestUIDs).
 		WithIndex(&chmv1alpha1.CheckNodeHealth{}, checkNodeHealthOwnerUIDIndex, func(obj client.Object) []string {
 			cnh := obj.(*chmv1alpha1.CheckNodeHealth)
 			var uids []string
@@ -160,7 +159,7 @@ func TestReconcileRejectsHealthSignalNameCollision(t *testing.T) {
 		Name:       "test-hcr",
 		UID:        types.UID("current-uid"),
 	}
-	for _, field := range []string{"missing", "apiVersion", "kind", "name", "uid", "provider"} {
+	for _, field := range []string{"missing", "apiVersion", "kind", "name", "uid", "provider", "unlabeled", "duplicate"} {
 		t.Run(field, func(t *testing.T) {
 			ref := owner
 			switch field {
@@ -176,6 +175,7 @@ func TestReconcileRejectsHealthSignalNameCollision(t *testing.T) {
 			hs := &healthv1alpha1.HealthSignal{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:            "test-hcr-clusterhealthmonitor",
+					Labels:          map[string]string{"health.aks.io/provider": "ClusterHealthMonitor"},
 					OwnerReferences: []metav1.OwnerReference{ref},
 				},
 			}
@@ -183,7 +183,10 @@ func TestReconcileRejectsHealthSignalNameCollision(t *testing.T) {
 				hs.OwnerReferences = nil
 			}
 			if field == "provider" {
-				hs.Labels = map[string]string{"health.aks.io/provider": "lab-a"}
+				hs.Labels["health.aks.io/provider"] = "lab-a"
+			}
+			if field == "unlabeled" {
+				hs.Labels = nil
 			}
 			hcr := &healthv1alpha1.HealthCheckRequest{
 				ObjectMeta: metav1.ObjectMeta{Name: owner.Name, UID: owner.UID},
@@ -194,7 +197,13 @@ func TestReconcileRejectsHealthSignalNameCollision(t *testing.T) {
 			}
 			ctx := context.Background()
 			scheme := newScheme()
-			c := newFakeClientBuilder(scheme).WithObjects(hcr, hs).Build()
+			objects := []client.Object{hcr, hs}
+			if field == "duplicate" {
+				duplicate := hs.DeepCopy()
+				duplicate.Name = "another-chm-signal"
+				objects = append(objects, duplicate)
+			}
+			c := newFakeClientBuilder(scheme).WithObjects(objects...).Build()
 			before := &healthv1alpha1.HealthSignal{}
 			if err := c.Get(ctx, client.ObjectKeyFromObject(hs), before); err != nil {
 				t.Fatal(err)
@@ -348,8 +357,9 @@ func TestReconcile(t *testing.T) {
 				}
 				hs := &healthv1alpha1.HealthSignal{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "test-unip-clusterhealthmonitor",
-						UID:  types.UID("existing-hs-uid"),
+						Name:   "test-unip-clusterhealthmonitor",
+						UID:    types.UID("existing-hs-uid"),
+						Labels: map[string]string{"health.aks.io/provider": "ClusterHealthMonitor"},
 						OwnerReferences: []metav1.OwnerReference{
 							{
 								APIVersion: healthv1alpha1.GroupVersion.String(),
@@ -428,8 +438,9 @@ func TestReconcile(t *testing.T) {
 				}
 				hs := &healthv1alpha1.HealthSignal{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "test-unip-clusterhealthmonitor",
-						UID:  types.UID("test-hs-uid"),
+						Name:   "test-unip-clusterhealthmonitor",
+						UID:    types.UID("test-hs-uid"),
+						Labels: map[string]string{"health.aks.io/provider": "ClusterHealthMonitor"},
 						OwnerReferences: []metav1.OwnerReference{
 							{
 								APIVersion: healthv1alpha1.GroupVersion.String(),
@@ -534,8 +545,9 @@ func TestReconcile(t *testing.T) {
 				}
 				hs := &healthv1alpha1.HealthSignal{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "test-unip-clusterhealthmonitor",
-						UID:  types.UID("test-hs-uid"),
+						Name:   "test-unip-clusterhealthmonitor",
+						UID:    types.UID("test-hs-uid"),
+						Labels: map[string]string{"health.aks.io/provider": "ClusterHealthMonitor"},
 						OwnerReferences: []metav1.OwnerReference{
 							{
 								APIVersion: healthv1alpha1.GroupVersion.String(),
