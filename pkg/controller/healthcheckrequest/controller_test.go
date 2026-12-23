@@ -2,7 +2,6 @@ package healthcheckrequest
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 
@@ -14,6 +13,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	healthv1alpha1 "github.com/Azure/aks-health-signal/api/health/v1alpha1"
 	chmv1alpha1 "github.com/Azure/cluster-health-monitor/apis/chm/v1alpha1"
@@ -31,11 +31,30 @@ func newScheme() *runtime.Scheme {
 }
 
 func TestReconcilePreservesOtherProviderSignal(t *testing.T) {
-	for _, existingCHMSignal := range []bool{false, true} {
-		t.Run(fmt.Sprintf("existingCHMSignal=%t", existingCHMSignal), func(t *testing.T) {
+	tests := []struct {
+		name                        string
+		existingCHMSignal           bool
+		completedOtherProviderCheck bool
+	}{
+		{name: "creates CHM signal"},
+		{name: "reuses labeled CHM signal", existingCHMSignal: true},
+		{name: "ignores completed check owned by another provider", completedOtherProviderCheck: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			scheme := newScheme()
 			now := metav1.Now()
+			passed := chmv1alpha1.CheckNodeHealthStatus{
+				FinishedAt: &now,
+				Conditions: []metav1.Condition{{
+					Type:               ConditionTypeHealthy,
+					Status:             metav1.ConditionTrue,
+					Reason:             "CheckPassed",
+					Message:            "PodNetwork: Healthy\nPodStartup: Healthy",
+					LastTransitionTime: now,
+				}},
+			}
 			hcr := &healthv1alpha1.HealthCheckRequest{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-hcr", UID: types.UID("test-hcr-uid")},
 				Spec: healthv1alpha1.HealthCheckRequestSpec{
@@ -66,7 +85,7 @@ func TestReconcilePreservesOtherProviderSignal(t *testing.T) {
 			}
 			objects := []client.Object{hcr, manual}
 			chmName := "test-hcr-clusterhealthmonitor"
-			if existingCHMSignal {
+			if tt.existingCHMSignal {
 				chmName = "existing-chm-signal"
 				hs := manual.DeepCopy()
 				hs.Name = chmName
@@ -75,11 +94,34 @@ func TestReconcilePreservesOtherProviderSignal(t *testing.T) {
 				hs.Status.Conditions = nil
 				objects = append(objects, hs)
 			}
+			expectedCheckCount := 1
+			if tt.completedOtherProviderCheck {
+				cnh := &chmv1alpha1.CheckNodeHealth{
+					ObjectMeta: metav1.ObjectMeta{Name: manual.Name},
+					Spec:       chmv1alpha1.CheckNodeHealthSpec{NodeRef: chmv1alpha1.NodeReference{Name: "test-node"}},
+					Status:     passed,
+				}
+				if err := controllerutil.SetControllerReference(manual, cnh, scheme); err != nil {
+					t.Fatal(err)
+				}
+				objects = append(objects, cnh)
+				expectedCheckCount++
+			}
 			c := newFakeClientBuilder(scheme).WithObjects(objects...).Build()
 			before := &healthv1alpha1.HealthSignal{}
 			if err := c.Get(ctx, client.ObjectKeyFromObject(manual), before); err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() {
+				got := &healthv1alpha1.HealthSignal{}
+				if err := c.Get(ctx, client.ObjectKeyFromObject(manual), got); err != nil {
+					t.Errorf("get other provider's signal after reconciliation: %v", err)
+					return
+				}
+				if diff := cmp.Diff(before, got); diff != "" {
+					t.Errorf("other provider's signal changed (-want +got):\n%s", diff)
+				}
+			})
 			r := &HealthCheckRequestReconciler{Client: c, Scheme: scheme}
 			req := ctrl.Request{NamespacedName: client.ObjectKey{Name: hcr.Name}}
 			if _, err := r.Reconcile(ctx, req); err != nil {
@@ -97,21 +139,17 @@ func TestReconcilePreservesOtherProviderSignal(t *testing.T) {
 			if err := c.List(ctx, cnhList); err != nil {
 				t.Fatal(err)
 			}
-			if len(cnhList.Items) != 1 || cnhList.Items[0].Name != chmName {
-				t.Fatalf("expected only CHM's CheckNodeHealth, got %v", cnhList.Items)
+			if len(cnhList.Items) != expectedCheckCount {
+				t.Fatalf("expected %d CheckNodeHealths, got %d", expectedCheckCount, len(cnhList.Items))
 			}
-			cnh := &cnhList.Items[0]
+			cnh := &chmv1alpha1.CheckNodeHealth{}
+			if err := c.Get(ctx, client.ObjectKey{Name: chmName}, cnh); err != nil {
+				t.Fatalf("get CheckNodeHealth for CHM's signal: %v", err)
+			}
 			if !metav1.IsControlledBy(cnh, hs) {
 				t.Fatal("CheckNodeHealth must be owned by CHM's signal")
 			}
-			cnh.Status.FinishedAt = &now
-			cnh.Status.Conditions = []metav1.Condition{{
-				Type:               ConditionTypeHealthy,
-				Status:             metav1.ConditionTrue,
-				Reason:             "CheckPassed",
-				Message:            "PodNetwork: Healthy\nPodStartup: Healthy",
-				LastTransitionTime: now,
-			}}
+			cnh.Status = passed
 			if err := c.Status().Update(ctx, cnh); err != nil {
 				t.Fatal(err)
 			}
@@ -123,13 +161,6 @@ func TestReconcilePreservesOtherProviderSignal(t *testing.T) {
 			}
 			if diff := cmp.Diff(cnh.Status.Conditions, hs.Status.Conditions); diff != "" {
 				t.Errorf("CHM signal conditions mismatch (-want +got):\n%s", diff)
-			}
-			got := &healthv1alpha1.HealthSignal{}
-			if err := c.Get(ctx, client.ObjectKeyFromObject(manual), got); err != nil {
-				t.Fatal(err)
-			}
-			if diff := cmp.Diff(before, got); diff != "" {
-				t.Errorf("other provider's signal changed (-want +got):\n%s", diff)
 			}
 		})
 	}
