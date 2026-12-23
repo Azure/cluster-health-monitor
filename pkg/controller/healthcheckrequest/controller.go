@@ -29,6 +29,9 @@ const (
 	// HealthSignalSource identifies this controller as the source of HealthSignal
 	HealthSignalSource = "ClusterHealthMonitor"
 
+	// Use the UpgradeGate label even though CHM's pinned API version doesn't export it.
+	healthSignalProviderLabel = "health.aks.io/provider"
+
 	// HealthCheckRequestKind is the kind string for HealthCheckRequest resources
 	HealthCheckRequestKind = "HealthCheckRequest"
 
@@ -163,9 +166,23 @@ func (r *HealthCheckRequestReconciler) ensureHealthSignal(ctx context.Context, h
 	healthSignalName := strings.ToLower(fmt.Sprintf("%s-%s", hcr.Name, HealthSignalSource))
 	existing := &healthv1alpha1.HealthSignal{}
 	if err := r.Get(ctx, client.ObjectKey{Name: healthSignalName}, existing); err == nil {
+		if provider, labeled := existing.Labels[healthSignalProviderLabel]; labeled && provider != HealthSignalSource {
+			return nil, fmt.Errorf("HealthSignal %q has conflicting provider %q", healthSignalName, provider)
+		}
 		for _, ref := range existing.OwnerReferences {
 			if ref.APIVersion == healthv1alpha1.GroupVersion.String() &&
 				ref.Kind == HealthCheckRequestKind && ref.Name == hcr.Name && ref.UID == hcr.UID {
+				if _, labeled := existing.Labels[healthSignalProviderLabel]; !labeled {
+					// Backfill legacy CHM signals without overriding concurrent metadata changes.
+					before := existing.DeepCopy()
+					if existing.Labels == nil {
+						existing.Labels = make(map[string]string)
+					}
+					existing.Labels[healthSignalProviderLabel] = HealthSignalSource
+					if err := r.Patch(ctx, existing, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+						return nil, fmt.Errorf("failed to label HealthSignal %q: %w", healthSignalName, err)
+					}
+				}
 				return existing, nil
 			}
 		}
@@ -177,7 +194,8 @@ func (r *HealthCheckRequestReconciler) ensureHealthSignal(ctx context.Context, h
 	// Create new HealthSignal with naming convention: {hcrName}-{source} (lowercase for RFC 1123)
 	healthSignal := &healthv1alpha1.HealthSignal{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: healthSignalName,
+			Name:   healthSignalName,
+			Labels: map[string]string{healthSignalProviderLabel: HealthSignalSource},
 			// don't use SetControllerReference here because we don't want block deletion of HealthSignal when HealthCheckRequest is deleted
 			// We only want Kubernetes GC to handle cleanup of HealthSignal
 			OwnerReferences: []metav1.OwnerReference{

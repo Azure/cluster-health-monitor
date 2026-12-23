@@ -63,7 +63,10 @@ the HealthSignal named `<request-name>-clusterhealthmonitor` (lowercase), and co
 the CNH result into that signal. Other providers may attach their own HealthSignals
 to the same request; CHM does not modify them. If its expected signal name already
 exists without an owner reference matching the current request's API version, kind,
-name and UID, reconciliation returns an error rather than adopting it.
+name and UID, reconciliation returns an error rather than adopting it. CHM sets
+`health.aks.io/provider: ClusterHealthMonitor` on the HealthSignal, not on the
+request. It backfills the label on matching legacy signals and rejects a signal
+whose provider label is already set to a different value.
 
 ## 4. Output
 

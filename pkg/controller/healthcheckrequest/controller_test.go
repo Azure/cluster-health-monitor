@@ -70,7 +70,7 @@ func TestReconcilePreservesOtherProviderSignal(t *testing.T) {
 				hs := manual.DeepCopy()
 				hs.Name = chmName
 				hs.UID = types.UID("chm-uid")
-				hs.Labels = nil
+				hs.Labels = map[string]string{"test.example.com/existing": "keep"}
 				hs.Status.Conditions = nil
 				objects = append(objects, hs)
 			}
@@ -88,6 +88,12 @@ func TestReconcilePreservesOtherProviderSignal(t *testing.T) {
 			hs := &healthv1alpha1.HealthSignal{}
 			if err := c.Get(ctx, client.ObjectKey{Name: chmName}, hs); err != nil {
 				t.Fatalf("CHM must create or reuse its own signal: %v", err)
+			}
+			if got := hs.Labels["health.aks.io/provider"]; got != "ClusterHealthMonitor" {
+				t.Errorf("provider label = %q, want ClusterHealthMonitor", got)
+			}
+			if existingCHMSignal && hs.Labels["test.example.com/existing"] != "keep" {
+				t.Error("backfilling provider label removed an existing label")
 			}
 			cnhList := &chmv1alpha1.CheckNodeHealthList{}
 			if err := c.List(ctx, cnhList); err != nil {
@@ -154,7 +160,7 @@ func TestReconcileRejectsHealthSignalNameCollision(t *testing.T) {
 		Name:       "test-hcr",
 		UID:        types.UID("current-uid"),
 	}
-	for _, field := range []string{"missing", "apiVersion", "kind", "name", "uid"} {
+	for _, field := range []string{"missing", "apiVersion", "kind", "name", "uid", "provider"} {
 		t.Run(field, func(t *testing.T) {
 			ref := owner
 			switch field {
@@ -176,6 +182,9 @@ func TestReconcileRejectsHealthSignalNameCollision(t *testing.T) {
 			if field == "missing" {
 				hs.OwnerReferences = nil
 			}
+			if field == "provider" {
+				hs.Labels = map[string]string{"health.aks.io/provider": "lab-a"}
+			}
 			hcr := &healthv1alpha1.HealthCheckRequest{
 				ObjectMeta: metav1.ObjectMeta{Name: owner.Name, UID: owner.UID},
 				Spec: healthv1alpha1.HealthCheckRequestSpec{
@@ -192,7 +201,7 @@ func TestReconcileRejectsHealthSignalNameCollision(t *testing.T) {
 			}
 			r := &HealthCheckRequestReconciler{Client: c, Scheme: scheme}
 			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(hcr)}); err == nil {
-				t.Fatal("expected an error for a conflicting HealthSignal owner")
+				t.Fatal("expected an error for a conflicting HealthSignal")
 			}
 			after := &healthv1alpha1.HealthSignal{}
 			if err := c.Get(ctx, client.ObjectKeyFromObject(hs), after); err != nil {
