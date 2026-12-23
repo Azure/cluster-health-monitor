@@ -60,7 +60,7 @@ An absent or unrecognized trigger leaves GPU eligibility unchanged, subject to t
 
 For AKS HealthCheckRequests, the controller copies the CNH result into a
 HealthSignal labeled `health.aks.io/provider: ClusterHealthMonitor` whose owner
-reference matches the current request's API version, kind, name and UID. CHM
+reference identifies the current request by API version, kind and UID. CHM
 does not modify other providers' signals or backfill unlabeled signals. If no
 signal matches, CHM creates one with that label and the lowercase name
 `<request-name>-clusterhealthmonitor`. Reconciliation returns an error if that

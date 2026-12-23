@@ -184,22 +184,11 @@ func (r *HealthCheckRequestReconciler) ensureHealthSignal(ctx context.Context, h
 	); err != nil {
 		return nil, fmt.Errorf("failed to list CHM HealthSignals for HealthCheckRequest %q: %w", hcr.Name, err)
 	}
-	var existing *healthv1alpha1.HealthSignal
-	for i := range signals.Items {
-		signal := &signals.Items[i]
-		if _, ok := lo.Find(signal.OwnerReferences, func(ref metav1.OwnerReference) bool {
-			return ref.APIVersion == healthv1alpha1.GroupVersion.String() &&
-				ref.Kind == HealthCheckRequestKind && ref.Name == hcr.Name && ref.UID == hcr.UID
-		}); !ok {
-			continue
-		}
-		if existing != nil {
-			return nil, fmt.Errorf("multiple CHM HealthSignals for HealthCheckRequest %q (UID %s)", hcr.Name, hcr.UID)
-		}
-		existing = signal
+	if len(signals.Items) > 1 {
+		return nil, fmt.Errorf("multiple CHM HealthSignals for HealthCheckRequest %q (UID %s)", hcr.Name, hcr.UID)
 	}
-	if existing != nil {
-		return existing, nil
+	if len(signals.Items) == 1 {
+		return &signals.Items[0], nil
 	}
 
 	// Create new HealthSignal with naming convention: {hcrName}-{source} (lowercase for RFC 1123)

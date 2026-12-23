@@ -37,7 +37,7 @@ func TestReconcilePreservesOtherProviderSignal(t *testing.T) {
 		completedOtherProviderCheck bool
 	}{
 		{name: "creates CHM signal"},
-		{name: "reuses labeled CHM signal", existingCHMSignal: true},
+		{name: "reuses labeled CHM signal by owner UID", existingCHMSignal: true},
 		{name: "ignores completed check owned by another provider", completedOtherProviderCheck: true},
 	}
 	for _, tt := range tests {
@@ -91,6 +91,8 @@ func TestReconcilePreservesOtherProviderSignal(t *testing.T) {
 				hs.Name = chmName
 				hs.UID = types.UID("chm-uid")
 				hs.Labels = map[string]string{"health.aks.io/provider": "ClusterHealthMonitor"}
+				// The owner UID identifies the request even if its name differs.
+				hs.OwnerReferences[0].Name = "stale-request-name"
 				hs.Status.Conditions = nil
 				objects = append(objects, hs)
 			}
@@ -192,7 +194,7 @@ func TestReconcileRejectsHealthSignalNameCollision(t *testing.T) {
 		Name:       "test-hcr",
 		UID:        types.UID("current-uid"),
 	}
-	for _, field := range []string{"missing", "apiVersion", "kind", "name", "uid", "provider", "unlabeled", "duplicate"} {
+	for _, field := range []string{"missing", "apiVersion", "kind", "uid", "provider", "unlabeled", "duplicate"} {
 		t.Run(field, func(t *testing.T) {
 			ref := owner
 			switch field {
@@ -200,8 +202,6 @@ func TestReconcileRejectsHealthSignalNameCollision(t *testing.T) {
 				ref.APIVersion = "other.example.com/v1"
 			case "kind":
 				ref.Kind = "OtherRequest"
-			case "name":
-				ref.Name = "other-request"
 			case "uid":
 				ref.UID = types.UID("previous-request-uid")
 			}
