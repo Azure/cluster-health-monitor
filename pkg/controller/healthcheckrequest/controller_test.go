@@ -108,10 +108,12 @@ func TestReconcilePreservesOtherProviderSignal(t *testing.T) {
 				expectedCheckCount++
 			}
 			c := newFakeClientBuilder(scheme).WithObjects(objects...).Build()
+			// Snapshot the entire other provider's signal so reconciliation cannot silently change its metadata or verdict.
 			before := &healthv1alpha1.HealthSignal{}
 			if err := c.Get(ctx, client.ObjectKeyFromObject(manual), before); err != nil {
 				t.Fatal(err)
 			}
+			// Compare after every test path; any mutation, including status or resourceVersion, fails the test.
 			t.Cleanup(func() {
 				got := &healthv1alpha1.HealthSignal{}
 				if err := c.Get(ctx, client.ObjectKeyFromObject(manual), got); err != nil {
