@@ -28,13 +28,15 @@ const (
 	// HealthSignalSource identifies this controller as the source of HealthSignal
 	HealthSignalSource = "ClusterHealthMonitor"
 
+	// Use the UpgradeGate label even though CHM's pinned API version doesn't export it.
+	healthSignalProviderLabel = "health.aks.io/provider"
+
 	// HealthCheckRequestKind is the kind string for HealthCheckRequest resources
 	HealthCheckRequestKind = "HealthCheckRequest"
 
 	// HealthSignalKind is the kind string for HealthSignal resources
 	HealthSignalKind = "HealthSignal"
 
-	// healthSignalOwnerUIDIndex is the field index for HealthSignal by owner UID
 	healthSignalOwnerUIDIndex = ".metadata.ownerReferences.healthSignal.uid"
 
 	// checkNodeHealthOwnerUIDIndex is the field index for CheckNodeHealth by owner UID
@@ -55,17 +57,7 @@ type HealthCheckRequestReconciler struct {
 
 // SetupWithManager sets up the controller with the Manager
 func (r *HealthCheckRequestReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// Set up field indexer to find HealthSignals by owner UID, so that we can efficiently find the HealthSignal associated with a HealthCheckRequest
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &healthv1alpha1.HealthSignal{}, healthSignalOwnerUIDIndex, func(obj client.Object) []string {
-		hs := obj.(*healthv1alpha1.HealthSignal)
-		var uids []string
-		for _, ref := range hs.OwnerReferences {
-			if ref.Kind == HealthCheckRequestKind {
-				uids = append(uids, string(ref.UID))
-			}
-		}
-		return uids
-	}); err != nil {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &healthv1alpha1.HealthSignal{}, healthSignalOwnerUIDIndex, healthSignalRequestUIDs); err != nil {
 		return err
 	}
 
@@ -173,24 +165,38 @@ func (r *HealthCheckRequestReconciler) Reconcile(ctx context.Context, req ctrl.R
 	return ctrl.Result{}, nil
 }
 
+func healthSignalRequestUIDs(obj client.Object) []string {
+	var uids []string
+	for _, ref := range obj.GetOwnerReferences() {
+		if ref.APIVersion == healthv1alpha1.GroupVersion.String() && ref.Kind == HealthCheckRequestKind {
+			uids = append(uids, string(ref.UID))
+		}
+	}
+	return uids
+}
+
 // ensureHealthSignal creates or retrieves the HealthSignal for the given HealthCheckRequest
 func (r *HealthCheckRequestReconciler) ensureHealthSignal(ctx context.Context, hcr *healthv1alpha1.HealthCheckRequest) (*healthv1alpha1.HealthSignal, error) {
-	// Find HealthSignal owned by this HealthCheckRequest using the field index
-	healthSignalList := &healthv1alpha1.HealthSignalList{}
-	if err := r.List(ctx, healthSignalList, client.MatchingFields{healthSignalOwnerUIDIndex: string(hcr.UID)}); err != nil {
-		return nil, fmt.Errorf("failed to list HealthSignals by owner UID: %w", err)
+	signals := &healthv1alpha1.HealthSignalList{}
+	if err := r.List(ctx, signals,
+		client.MatchingFields{healthSignalOwnerUIDIndex: string(hcr.UID)},
+		client.MatchingLabels{healthSignalProviderLabel: HealthSignalSource},
+	); err != nil {
+		return nil, fmt.Errorf("failed to list CHM HealthSignals for HealthCheckRequest %q: %w", hcr.Name, err)
 	}
-
-	if len(healthSignalList.Items) > 0 {
-		// Return the first (and should be only) HealthSignal owned by this HealthCheckRequest
-		return &healthSignalList.Items[0], nil
+	if len(signals.Items) > 1 {
+		return nil, fmt.Errorf("multiple CHM HealthSignals for HealthCheckRequest %q (UID %s)", hcr.Name, hcr.UID)
+	}
+	if len(signals.Items) == 1 {
+		return &signals.Items[0], nil
 	}
 
 	// Create new HealthSignal with naming convention: {hcrName}-{source} (lowercase for RFC 1123)
 	healthSignalName := strings.ToLower(fmt.Sprintf("%s-%s", hcr.Name, HealthSignalSource))
 	healthSignal := &healthv1alpha1.HealthSignal{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: healthSignalName,
+			Name:   healthSignalName,
+			Labels: map[string]string{healthSignalProviderLabel: HealthSignalSource},
 			// don't use SetControllerReference here because we don't want block deletion of HealthSignal when HealthCheckRequest is deleted
 			// We only want Kubernetes GC to handle cleanup of HealthSignal
 			OwnerReferences: []metav1.OwnerReference{
@@ -213,7 +219,7 @@ func (r *HealthCheckRequestReconciler) ensureHealthSignal(ctx context.Context, h
 	}
 
 	if err := r.Create(ctx, healthSignal); err != nil {
-		return nil, fmt.Errorf("failed to create HealthSignal: %w", err)
+		return nil, fmt.Errorf("failed to create HealthSignal %q: %w", healthSignalName, err)
 	}
 
 	klog.InfoS("Created HealthSignal", "name", healthSignalName, "source", HealthSignalSource, "node", hcr.Spec.TargetRef.Name)
