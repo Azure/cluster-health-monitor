@@ -454,6 +454,17 @@ func waitForControllerRollout(ctx context.Context, generation int64) {
 		g.Expect(deployment.Status.ReadyReplicas).To(Equal(int32(1)))
 		g.Expect(deployment.Status.AvailableReplicas).To(Equal(int32(1)))
 		g.Expect(deployment.Status.UnavailableReplicas).To(Equal(int32(0)))
+
+		// Deployment replica counts exclude terminating pods, which can still reconcile requests.
+		selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
+		g.Expect(err).NotTo(HaveOccurred())
+		pods, err := clientset.CoreV1().Pods(deployment.Namespace).List(ctx, metav1.ListOptions{
+			LabelSelector: selector.String(),
+		})
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(pods.Items).To(HaveLen(1), "old controller pods must be gone before continuing")
+		g.Expect(pods.Items[0].DeletionTimestamp).To(BeNil())
+		g.Expect(pods.Items[0].Spec.Containers[0].Args).To(Equal(deployment.Spec.Template.Spec.Containers[0].Args))
 	}, "90s", "1s").Should(Succeed())
 }
 
